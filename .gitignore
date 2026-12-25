@@ -1,0 +1,43 @@
+# Sistema operacional
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editores / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.sublime-project
+*.sublime-workspace
+
+# Logs e temporários
+*.log
+logs/
+test/
+tmp/
+temp/
+*.tmp
+*.pid
+
+# Ambiente / segredos
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+secrets/
+
+# Backups
+*.bak
+*.backup
+*.orig
+
+# Pacotes / artefatos locais
+*.deb
+*.tar.gz
+*.zip
+downloads/
