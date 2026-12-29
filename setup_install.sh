@@ -430,12 +430,12 @@ main_menu() {
                 --item.foreground="252" \
                 --padding="1 2" \
                 --header "Selecione uma opção:" \
-                "🛠️  PREPARAR   •  Sources, pacotes, SSH e etcs       (em breve)" \
+                "🛠️  PREPARAR   •  Sources, pacotes, SSH e etcs" \
                 "⚙️  SERVIÇOS   •  DNS, Zabbix, NTP, FTP e etcs" \
                 "🧽  LIMPEZA    •  Remover temporários e cache        (em breve)" \
                 "🚪  SAIR       •  Encerrar o Setup_Server") || true
         else
-            echo "  1) PREPARAR   -  Sources, pacotes, SSH e etcs     (em breve)"
+            echo "  1) PREPARAR   -  Sources, pacotes, SSH e etcs"
             echo "  2) SERVIÇOS   -  DNS, Zabbix, NTP, FTP e etcs"
             echo "  3) LIMPEZA    -  Remover temporários e cache      (em breve)"
             echo "  4) SAIR       -  Encerrar o Setup_Server"
