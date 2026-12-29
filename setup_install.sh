@@ -359,7 +359,7 @@ run_unbound() {
 
 menu_servicos() {
     local items=(
-        "$(menu_row "🌐" "Unbound DNS" "(disponível)")"
+        "$(menu_row "🌐" "DNS Recursivo (Unbound + BGP)" "(disponível)")"
         "$(menu_row "📊" "Zabbix" "(em breve)")"
         "$(menu_row "🕒" "NTP" "(em breve)")"
         "$(menu_row "📁" "FTP" "(em breve)")"
@@ -388,7 +388,7 @@ menu_servicos() {
         fi
 
         case "${choice}" in
-            *"Unbound DNS"*|"1")
+            *"DNS Recursivo"*|*"Unbound DNS"*|"1")
                 run_unbound
                 ;;
             *Zabbix*|"2")

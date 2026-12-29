@@ -2,24 +2,27 @@
 set -euo pipefail
 
 # ============================================================
-# Setup_Server - Módulo Unbound DNS (SERVIÇOS > Unbound DNS)
+# Setup_Server - DNS Recursivo (Unbound) + BGP (FRR)
 # Chamado por: setup_install.sh -> scripts/services/unbound.sh
+# Baseado em: dns-recursivo.sh v3.2 (Debian 13 Trixie)
 #
-# Fluxo único guiado:
-#   1. Instala unbound + dependências
-#   2. Pergunta porta, endereços de escuta, redes autorizadas, upstream e bloqueio
-#   3. Faz backup da configuração atual
-#   4. Grava /etc/unbound/unbound.conf.d/setup-server.conf
-#      (e setup-blocklist.conf quando bloqueio for ativado)
-#   5. Valida com unbound-checkconf e reinicia o serviço
-#   6. Testa a resolução com dig
+# Fluxo único guiado (progresso [n/10 | %]):
+#   1. Instala Unbound, FRR (repos Debian) e utilitários
+#   2. Detecta interface, IPs, gateway, rede de clientes e tuning
+#   3. Pergunta o ASN e busca blocos IPv4/IPv6 anunciados (RIPEstat/RADB)
+#   4. Configura loopbacks DNS e sysctl/conntrack
+#   5. Configura NTPsec (preserva config gerenciada pelo módulo NTP)
+#   6. Gera fragmentos do Unbound (inclui access-control do ASN)
+#   7. Ajusta /etc/resolv.conf
+#   8. Configura BGP/FRR (preserva bloco RPKI/ROV)
+#   9. Valida e reinicia os serviços
+#  10. Verificação final (status + dig)
 #
 # Variáveis opcionais (pulam as perguntas correspondentes):
-#   UNBOUND_PORT           - porta de escuta (padrão: 53)
-#   UNBOUND_INTERFACE      - endereços de escuta separados por espaço
-#   UNBOUND_ACCESS         - CIDRs autorizados separados por espaço
-#   UNBOUND_FORWARD        - upstreams separados por espaço ("none" = recursivo)
-#   UNBOUND_BLOCKLIST_FILE - arquivo com domínios a bloquear
+#   UNBOUND_ASN            - ASN do provedor (ex.: AS262123; 00000/none = sem BGP)
+#   UNBOUND_ACCESS         - CIDRs extras autorizados no access-control
+#   UNBOUND_CONF_DIR       - diretório de fragmentos do Unbound
+#   CLIENT_NET, UNBOUND_MSG_CACHE, UNBOUND_RRSET_CACHE, CONNTRACK_MAX
 #
 # Log completo: /var/log/setup.log
 # ============================================================
@@ -30,13 +33,21 @@ ROOT_DIR="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 LOG_FILE="/var/log/setup.log"
 SCRIPT_NAME="scripts/services/unbound.sh"
 
-UNBOUND_CONF_DIR="/etc/unbound/unbound.conf.d"
-UNBOUND_MAIN_CONF="/etc/unbound/unbound.conf"
-SETUP_CONF="${UNBOUND_CONF_DIR}/setup-server.conf"
-BLOCKLIST_CONF="${UNBOUND_CONF_DIR}/setup-blocklist.conf"
-BACKUP_ROOT="/var/backups/setup-server"
+RUN_TS="$(date '+%Y%m%d_%H%M%S')"
+VERSION="3.2-setup-server"
+BACKUP_DIR="/var/backups/setup-server/dns-recursivo_${RUN_TS}"
 
-STEP_TOTAL=6
+# IPs fixos dos loopbacks DNS
+DNS_LO_IPV4_1="10.10.10.10"
+DNS_LO_IPV4_2="10.10.11.11"
+DNS_LO_IPV6_1="fc00::10:10:10:10"
+DNS_LO_IPV6_2="fc00::10:10:11:11"
+
+UNBOUND_CONF_DIR="${UNBOUND_CONF_DIR:-/etc/unbound/unbound.conf.d}"
+UNBOUND_MAIN_CONF="/etc/unbound/unbound.conf"
+BLOCKLIST_FILE="/etc/unbound/bloqueio.conf"
+
+STEP_TOTAL=10
 STEP_CURRENT=0
 
 RED='\033[0;31m'
@@ -47,13 +58,14 @@ BOLD='\033[1m'
 NC='\033[0m'
 
 # -------------------------
-# Log e UI
+# Log, progresso e UI
 # -------------------------
 log() {
     local ts
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
     printf '[%s] [UNBOUND] [INFO] %s\n' "$ts" "$*" >>"$LOG_FILE"
 }
+export -f log
 
 step() {
     STEP_CURRENT=$((STEP_CURRENT + 1))
@@ -89,6 +101,14 @@ avisar_terminal() {
     fi
 }
 
+erro_ui() {
+    if command -v gum >/dev/null 2>&1; then
+        gum style --foreground 196 "  ✗ $*"
+    else
+        echo -e "  ${RED}✗${NC} $*" >&2
+    fi
+}
+
 log_error() {
     local ts
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
@@ -109,7 +129,7 @@ run_step() {
     log "Executando: ${title}"
     if command -v gum >/dev/null 2>&1; then
         if gum spin --spinner dot --title "  ${title}" -- \
-            bash -c '"${@:2}" >>"$1" 2>&1' _ "$LOG_FILE" "$@"; then
+            bash -c '"$@" >>"$0" 2>&1' "$LOG_FILE" "$@"; then
             return 0
         fi
     elif "$@" >>"$LOG_FILE" 2>&1; then
@@ -118,13 +138,44 @@ run_step() {
     die "Falha na etapa: ${title}"
 }
 
-step_apt_install() {
-    DEBIAN_FRONTEND=noninteractive apt-get -y install unbound dnsutils iproute2
+run_step_soft() {
+    local title="$1"
+    shift
+
+    log "Executando (não fatal): ${title}"
+    if command -v gum >/dev/null 2>&1; then
+        if gum spin --spinner dot --title "  ${title}" -- \
+            bash -c '"$@" >>"$0" 2>&1' "$LOG_FILE" "$@"; then
+            return 0
+        fi
+    elif "$@" >>"$LOG_FILE" 2>&1; then
+        return 0
+    fi
+    log "Aviso: etapa não fatal falhou: ${title}"
+    return 1
 }
-export -f step_apt_install
+
+step_packages() {
+    local pacote
+    local pacotes=(
+        unbound iproute2 dnsutils bind9-dnsutils python3 curl wget
+        jq whois ca-certificates gnupg rsync ntpsec irqbalance
+        frr frr-doc frr-pythontools frr-rpki-rtrlib
+    )
+    for pacote in "${pacotes[@]}"; do
+        if dpkg -s "$pacote" >/dev/null 2>&1; then
+            log "Pacote já instalado: ${pacote}"
+        else
+            log "Instalando pacote: ${pacote}"
+            DEBIAN_FRONTEND=noninteractive apt-get -y install "$pacote"
+        fi
+    done
+    systemctl enable irqbalance || true
+}
+export -f step_packages
 
 # -------------------------
-# Entrada interativa (TTY direto)
+# Entrada interativa (/dev/tty)
 # -------------------------
 drain_tty() {
     IFS= read -r -t 0.05 -N 4096 _ </dev/tty 2>/dev/null || true
@@ -167,41 +218,14 @@ ask_yes_no() {
         case "$resp" in
             s|sim|y|yes) return 0 ;;
             n|nao|não|no) return 1 ;;
-            *)
-                if command -v gum >/dev/null 2>&1; then
-                    gum style --foreground 196 "  ✗ Responda s ou n."
-                else
-                    echo -e "  ${RED}✗${NC} Responda s ou n." >&2
-                fi
-                ;;
+            *) erro_ui "Responda s ou n." ;;
         esac
     done
 }
 
-erro_ui() {
-    if command -v gum >/dev/null 2>&1; then
-        gum style --foreground 196 "  ✗ $*"
-    else
-        echo -e "  ${RED}✗${NC} $*" >&2
-    fi
-}
-
 # -------------------------
-# Validações
+# Validações e normalização
 # -------------------------
-validar_porta() {
-    [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
-}
-
-validar_endereco() {
-    local v="$1"
-    # IPv4 (com CIDR opcional), IPv6 (com CIDR opcional) ou hostname simples
-    [[ "$v" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]] && return 0
-    [[ "$v" == *:* ]] && return 0
-    [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] && return 0
-    return 1
-}
-
 validar_cidr() {
     local v="$1" ip mask
     if [[ "$v" == */* ]]; then
@@ -214,338 +238,737 @@ validar_cidr() {
             (( 10#$mask <= 32 ))
         fi
     else
-        validar_endereco "$v"
+        [[ "$v" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || [[ "$v" == *:* ]]
     fi
 }
 
+validar_asn() {
+    local raw="${1,,}"
+    raw="${raw#as}"
+    [[ "$raw" =~ ^[0-9]+$ ]] && (( 10#$raw >= 1 && 10#$raw <= 4294967295 ))
+}
+
 normalizar_lista() {
-    # Converte vírgulas/ponto-e-vírgula/quebras em espaços e remove vazios
     local raw="${1//,/' '}"
     raw="${raw//;/' '}"
     raw="${raw//$'\n'/' '}"
+    local -a itens=()
     local item out=""
-    for item in $raw; do
+    read -r -a itens <<< "$raw"
+    for item in "${itens[@]}"; do
         [[ -n "$item" ]] && out+="${out:+ }${item}"
     done
     printf '%s' "$out"
 }
 
-normalizar_dominio() {
-    local d="$1"
-    d="${d,,}"
-    d="${d#http://}"
-    d="${d#https://}"
-    d="${d%%/*}"
-    d="${d%%:*}"
-    d="${d%.}"
-    # Aceita apenas caracteres válidos de domínio
-    [[ "$d" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || return 1
-    printf '%s.' "$d"
+# -------------------------
+# Backups
+# -------------------------
+init_backup() {
+    mkdir -p "$BACKUP_DIR"
+    log "Backups em ${BACKUP_DIR}"
+}
+
+backup_file() {
+    local file="$1" dest
+    [[ -f "$file" ]] || return 0
+    dest="${BACKUP_DIR}/$(basename "$file").bak"
+    cp -p "$file" "$dest"
+    log "Backup: ${file} -> ${dest}"
+}
+
+extrair_bloco_rpki() {
+    local arquivo="$1"
+    [[ -f "$arquivo" ]] || return 0
+    awk '/^# >>> RPKI ROV START/ { dentro = 1 }
+         dentro { print }
+         /^# <<< RPKI ROV END/ { dentro = 0 }' "$arquivo"
 }
 
 # -------------------------
-# Etapas
+# Etapa 2 - Detecção de rede
 # -------------------------
-coletar_configuracao() {
-    local entrada=""
+collect_network_info() {
+    local route_output ipv4_cidr s
 
-    # --- Porta ---
-    if [[ -n "${UNBOUND_PORT:-}" ]]; then
-        validar_porta "$UNBOUND_PORT" || die "UNBOUND_PORT inválida: ${UNBOUND_PORT}"
-        UNBOUND_PORT="$((10#$UNBOUND_PORT))"
-        avisar_terminal "Porta veio de UNBOUND_PORT=${UNBOUND_PORT}"
-    else
-        while true; do
-            entrada="$(ask_input "Porta de escuta do Unbound (Ex.: 53 ou 5353)" "53")" \
-                || die "Sem terminal para perguntar a porta. Defina UNBOUND_PORT."
-            entrada="${entrada//[[:space:]]/}"
-            [[ -z "$entrada" ]] && entrada="53"
-            if validar_porta "$entrada"; then
-                UNBOUND_PORT="$((10#$entrada))"
-                break
-            fi
-            erro_ui "Porta inválida: '${entrada}'. Use um número de 1 a 65535."
-        done
+    route_output="$(ip route show 2>/dev/null)" || true
+    PRIMARY_IF="$(echo "$route_output" | awk '/^default/ {print $5; exit}')"
+    if [[ -z "$PRIMARY_IF" ]]; then
+        PRIMARY_IF="$(ip -4 addr show 2>/dev/null \
+            | awk '/^[0-9]+:/ && !/loopback/ {gsub(":",""); print $2; exit}' || true)"
     fi
+    [[ -n "$PRIMARY_IF" ]] || die "Não foi possível detectar a interface de rede primária."
 
-    # --- Endereços de escuta ---
-    if [[ -n "${UNBOUND_INTERFACE:-}" ]]; then
-        UNBOUND_INTERFACE="$(normalizar_lista "$UNBOUND_INTERFACE")"
-        avisar_terminal "Escuta veio de UNBOUND_INTERFACE=${UNBOUND_INTERFACE}"
-    else
-        while true; do
-            entrada="$(ask_input "Endereços de escuta (separados por espaço)" "127.0.0.1 0.0.0.0")" \
-                || die "Sem terminal para perguntar os endereços de escuta."
-            entrada="$(normalizar_lista "$entrada")"
-            [[ -z "$entrada" ]] && entrada="127.0.0.1 0.0.0.0"
-            if validar_lista_enderecos "$entrada"; then
-                UNBOUND_INTERFACE="$entrada"
-                break
-            fi
-            erro_ui "Endereço inválido. Informe IPs (ex.: 127.0.0.1 0.0.0.0)."
-        done
-    fi
+    ipv4_address="$(ip -4 addr show "$PRIMARY_IF" | awk '/inet / {split($2,a,"/"); print a[1]; exit}' || true)"
+    ipv4_gateway="$(ip route show default dev "$PRIMARY_IF" | awk '/default/ {print $3; exit}' || true)"
+    ipv6_address="$(ip -6 addr show "$PRIMARY_IF" scope global | awk '/inet6/ {split($2,a,"/"); print a[1]; exit}' || true)"
+    ipv6_gateway="$(ip -6 route show default dev "$PRIMARY_IF" | awk '/default/ {print $3; exit}' || true)"
 
-    # --- Redes autorizadas ---
-    if [[ -n "${UNBOUND_ACCESS:-}" ]]; then
-        UNBOUND_ACCESS="$(normalizar_lista "$UNBOUND_ACCESS")"
-        avisar_terminal "Redes autorizadas vieram de UNBOUND_ACCESS=${UNBOUND_ACCESS}"
-    else
-        local default_access="127.0.0.0/8 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 ::1/128"
-        while true; do
-            entrada="$(ask_input "Redes autorizadas a consultar (CIDR)" "$default_access")" \
-                || die "Sem terminal para perguntar as redes autorizadas."
-            entrada="$(normalizar_lista "$entrada")"
-            [[ -z "$entrada" ]] && entrada="$default_access"
-            if validar_lista_cidr "$entrada"; then
-                UNBOUND_ACCESS="$entrada"
-                break
-            fi
-            erro_ui "CIDR inválido. Informe redes como 192.168.0.0/16 ou IPs."
-        done
-    fi
+    [[ -n "$ipv4_address" ]] || die "Não foi possível detectar IPv4 em ${PRIMARY_IF}."
+    [[ -n "$ipv4_gateway" ]] || die "Não foi possível detectar o gateway IPv4."
 
-    # --- Upstream (forward-zone) ---
-    if [[ -n "${UNBOUND_FORWARD+x}" ]]; then
-        UNBOUND_FORWARD="$(normalizar_lista "$UNBOUND_FORWARD")"
-        avisar_terminal "Upstream veio de UNBOUND_FORWARD=${UNBOUND_FORWARD:-recursivo}"
-    elif ask_yes_no "Usar encaminhamento para DNS upstream (forwarding)?" "s"; then
-        while true; do
-            entrada="$(ask_input "Servidores DNS upstream (espaço; 'none' = recursivo)" "1.1.1.1 8.8.8.8")" \
-                || die "Sem terminal para perguntar os upstreams."
-            entrada="$(normalizar_lista "$entrada")"
-            [[ -z "$entrada" ]] && entrada="none"
-            if [[ "${entrada,,}" == "none" ]]; then
-                UNBOUND_FORWARD=""
-                break
-            fi
-            if validar_lista_enderecos "$entrada"; then
-                UNBOUND_FORWARD="$entrada"
-                break
-            fi
-            erro_ui "Upstream inválido. Informe IPs (ex.: 1.1.1.1 8.8.8.8) ou 'none'."
-        done
-    else
-        UNBOUND_FORWARD=""
-    fi
-
-    # --- Bloqueio opcional de domínios ---
-    UNBOUND_BLOCK_DOMAINS=""
-    if [[ -n "${UNBOUND_BLOCKLIST_FILE:-}" ]]; then
-        [[ -r "$UNBOUND_BLOCKLIST_FILE" ]] || die "Arquivo de blocklist ilegível: ${UNBOUND_BLOCKLIST_FILE}"
-        UNBOUND_BLOCK_DOMAINS="$(carregar_blocklist_arquivo "$UNBOUND_BLOCKLIST_FILE")"
-        avisar_terminal "Blocklist carregada de ${UNBOUND_BLOCKLIST_FILE}"
-    elif ask_yes_no "Ativar bloqueio de domínios (ads/malware)?" "n"; then
-        local file_path="" manual=""
-        file_path="$(ask_input "Arquivo com lista de domínios (Enter para digitar ou pular)" "")" || true
-        file_path="${file_path//[[:space:]]/}"
-
-        if [[ -n "$file_path" ]]; then
-            [[ -r "$file_path" ]] || die "Arquivo de blocklist não encontrado: ${file_path}"
-            UNBOUND_BLOCK_DOMAINS="$(carregar_blocklist_arquivo "$file_path")"
-        else
-            manual="$(ask_input "Domínios a bloquear (separados por espaço/vírgula)" "")" || true
-            UNBOUND_BLOCK_DOMAINS="$(normalizar_dominios "$manual")"
+    HAS_IPV6=false
+    IPV6_PREFIX=""
+    if [[ -n "$ipv6_address" && -n "$ipv6_gateway" ]]; then
+        HAS_IPV6=true
+        if command -v python3 >/dev/null 2>&1; then
+            IPV6_PREFIX="$(python3 -c "
+import ipaddress, sys
+try:
+    print(str(ipaddress.IPv6Network('${ipv6_address}/32', strict=False)))
+except Exception:
+    sys.exit(1)
+" 2>/dev/null)" || IPV6_PREFIX=""
         fi
-        [[ -n "$UNBOUND_BLOCK_DOMAINS" ]] \
-            && avisar_terminal "Bloqueio configurado: $(printf '%s' "$UNBOUND_BLOCK_DOMAINS" | wc -w) domínio(s)" \
-            || avisar_terminal "Nenhum domínio informado; bloqueio não será criado"
+        [[ -n "$IPV6_PREFIX" ]] || IPV6_PREFIX="$(echo "$ipv6_address" | awk -F: '{printf "%s:%s::/32\n",$1,$2}')"
+    else
+        log "IPv6 não detectado — configurações IPv6 serão omitidas."
     fi
 
-    log "Parâmetros: porta=${UNBOUND_PORT} escuta='${UNBOUND_INTERFACE}' acesso='${UNBOUND_ACCESS}' upstream='${UNBOUND_FORWARD:-recursivo}' bloqueio='${UNBOUND_BLOCK_DOMAINS:-nao}'"
+    CPU_CORES="$(nproc 2>/dev/null || echo 1)"
+    UNBOUND_THREADS=$(( CPU_CORES > 8 ? 8 : CPU_CORES ))
+    s=1
+    while (( s < UNBOUND_THREADS )); do s=$(( s * 2 )); done
+    UNBOUND_SLABS=$(( s > 8 ? 8 : s ))
+
+    TOTAL_MEM_MB="$(awk '/^MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null)"
+    [[ -n "$TOTAL_MEM_MB" && "$TOTAL_MEM_MB" -gt 0 ]] || TOTAL_MEM_MB=4096
+
+    local msg_cache=$(( TOTAL_MEM_MB * 15 / 100 ))
+    if (( msg_cache < 256 )); then msg_cache=256; fi
+    if (( msg_cache > 4096 )); then msg_cache=4096; fi
+    UNBOUND_MSG_CACHE="${UNBOUND_MSG_CACHE:-${msg_cache}m}"
+
+    local rrset_cache=$(( TOTAL_MEM_MB * 10 / 100 ))
+    if (( rrset_cache < 128 )); then rrset_cache=128; fi
+    if (( rrset_cache > 2048 )); then rrset_cache=2048; fi
+    UNBOUND_RRSET_CACHE="${UNBOUND_RRSET_CACHE:-${rrset_cache}m}"
+
+    CONNTRACK_MAX="${CONNTRACK_MAX:-$(( TOTAL_MEM_MB * 1024 / 2 ))}"
+    if (( CONNTRACK_MAX < 1048576 )); then CONNTRACK_MAX=1048576; fi
+    if (( CONNTRACK_MAX > 10485760 )); then CONNTRACK_MAX=10485760; fi
+    CONNTRACK_BUCKETS="${CONNTRACK_BUCKETS:-$(( CONNTRACK_MAX / 8 ))}"
+
+    CLIENT_NET="${CLIENT_NET:-}"
+    ipv4_cidr="$(ip -4 -o addr show dev "$PRIMARY_IF" | awk '/inet /{print $4; exit}' || true)"
+    IPV4_PREFIX="${ipv4_cidr##*/}"
+    [[ -n "$IPV4_PREFIX" ]] || IPV4_PREFIX=24
+    if [[ -z "$CLIENT_NET" && -n "$ipv4_cidr" ]] && command -v python3 >/dev/null 2>&1; then
+        CLIENT_NET="$(python3 -c "import ipaddress;print(ipaddress.IPv4Network('${ipv4_cidr}',strict=False))" 2>/dev/null)" || true
+    fi
+
+    log "Interface=${PRIMARY_IF} IPv4=${ipv4_address}/${IPV4_PREFIX} GW=${ipv4_gateway}"
+    log "IPv6=${ipv6_address:-nao} GW6=${ipv6_gateway:-nao} Prefixo6=${IPV6_PREFIX:-nao}"
+    log "CPUs=${CPU_CORES} threads=${UNBOUND_THREADS} slabs=${UNBOUND_SLABS} RAM=${TOTAL_MEM_MB}MB"
+    log "cache msg=${UNBOUND_MSG_CACHE} rrset=${UNBOUND_RRSET_CACHE} conntrack=${CONNTRACK_MAX}/${CONNTRACK_BUCKETS}"
+    log "CLIENT_NET=${CLIENT_NET:-nao detectada}"
+
+    avisar_terminal "${PRIMARY_IF}: ${ipv4_address}/${IPV4_PREFIX} (GW ${ipv4_gateway})${HAS_IPV6:+ | IPv6 ${ipv6_address}}"
+    avisar_terminal "Unbound: ${UNBOUND_THREADS} threads | cache ${UNBOUND_MSG_CACHE}/${UNBOUND_RRSET_CACHE} | clientes ${CLIENT_NET:-padrão}"
 }
 
-validar_lista_enderecos() {
-    local item
-    for item in $1; do
-        validar_endereco "$item" || return 1
+# -------------------------
+# Etapa 3 - ASN e blocos BGP
+# -------------------------
+buscar_blocos_asn() {
+    local asn="$1" url tmp="" raw="" prefix="" out=""
+
+    url="https://stat.ripe.net/data/announced-prefixes/data.json?resource=${asn}"
+    tmp="$(mktemp)"
+    if curl -fsSL --max-time 20 "$url" -o "$tmp" 2>>"$LOG_FILE"; then
+        raw="$(jq -r 'select(.status == "ok") | .data.prefixes[].prefix' "$tmp" 2>>"$LOG_FILE" | sort -u)" || true
+        log "RIPEstat: $(printf '%s' "$raw" | wc -w) prefixo(s) para ${asn}"
+    else
+        log "RIPEstat indisponível para ${asn}; tentando whois RADB"
+    fi
+    rm -f "$tmp"
+
+    if [[ -z "$raw" ]] && command -v whois >/dev/null 2>&1; then
+        raw="$(whois -h whois.radb.net -- "-i origin ${asn}" 2>>"$LOG_FILE" \
+            | awk '/^(route|route6):/ {print $2}' | sort -u)" || true
+        log "whois RADB: $(printf '%s' "$raw" | wc -w) prefixo(s) para ${asn}"
+    fi
+
+    for prefix in $raw; do
+        if validar_cidr "$prefix"; then
+            out+="${out:+ }${prefix}"
+        fi
     done
-    return 0
-}
-
-validar_lista_cidr() {
-    local item
-    for item in $1; do
-        validar_cidr "$item" || return 1
-    done
-    return 0
-}
-
-carregar_blocklist_arquivo() {
-    local file="$1" linha dominio out=""
-    while IFS= read -r linha || [[ -n "$linha" ]]; do
-        linha="${linha%%#*}"
-        linha="$(normalizar_lista "$linha")"
-        [[ -z "$linha" ]] && continue
-        # Suporta formato hosts ("0.0.0.0 dominio.com") ou lista pura
-        case "$linha" in
-            0.0.0.0\ *|127.0.0.1\ *|::*\ *) linha="${linha#* }" ;;
-        esac
-        for dominio in $linha; do
-            dominio="$(normalizar_dominio "$dominio")" 2>/dev/null || continue
-            [[ -n "$dominio" ]] && out+="${out:+ }${dominio}"
-        done
-    done < "$file"
     printf '%s' "$out"
 }
 
-normalizar_dominios() {
-    local raw item dominio out=""
-    raw="$(normalizar_lista "$1")"
-    for item in $raw; do
-        dominio="$(normalizar_dominio "$item")" 2>/dev/null || continue
-        [[ -n "$dominio" ]] && out+="${out:+ }${dominio}"
-    done
-    printf '%s' "$out"
-}
+collect_asn() {
+    local entrada="" asn_num=""
 
-fazer_backup() {
-    local ts backup_dir
-    ts="$(date '+%Y%m%d_%H%M%S')"
-    backup_dir="${BACKUP_ROOT}/unbound_${ts}"
-
-    mkdir -p "$backup_dir" >>"$LOG_FILE" 2>&1
-    if [[ -f "$UNBOUND_MAIN_CONF" ]]; then
-        cp -p "$UNBOUND_MAIN_CONF" "${backup_dir}/unbound.conf" >>"$LOG_FILE" 2>&1
-        log "Backup de ${UNBOUND_MAIN_CONF} -> ${backup_dir}/unbound.conf"
+    if [[ -n "${UNBOUND_ASN:-}" ]]; then
+        entrada="$UNBOUND_ASN"
+    else
+        entrada="$(ask_input "ASN do provedor (ex.: AS262123; 00000 para pular BGP)" "")" \
+            || die "Sem terminal para perguntar o ASN. Defina UNBOUND_ASN=00000 (sem BGP) ou UNBOUND_ACCESS."
     fi
-    if [[ -d "$UNBOUND_CONF_DIR" ]]; then
-        cp -a "$UNBOUND_CONF_DIR" "${backup_dir}/unbound.conf.d" >>"$LOG_FILE" 2>&1
-        log "Backup de ${UNBOUND_CONF_DIR} -> ${backup_dir}/unbound.conf.d"
-    fi
-    UNBOUND_BACKUP_DIR="$backup_dir"
-}
 
-garantir_include() {
-    # O pacote Debian já inclui unbound.conf.d/*.conf; garante se algum
-    # administrador tiver removido a linha.
-    if grep -Eq '^[[:space:]]*include:[[:space:]]+.*unbound\.conf\.d' "$UNBOUND_MAIN_CONF" 2>>"$LOG_FILE"; then
+    entrada="$(normalizar_lista "$entrada")"
+    entrada="${entrada%% *}"
+    entrada="${entrada//[[:space:]]/}"
+
+    if [[ -z "$entrada" || "${entrada,,}" == "none" || "$entrada" == "00000" ]]; then
+        ASN=""
+        UNBOUND_ASN_PREFIXES=""
+        avisar_terminal "BGP desativado — libere as redes manualmente se necessário"
+        log "ASN/ BGP pulado; nenhum bloco consultado"
         return 0
     fi
-    printf '\ninclude: "/etc/unbound/unbound.conf.d/*.conf"\n' >>"$UNBOUND_MAIN_CONF"
-    log "include de unbound.conf.d adicionado a ${UNBOUND_MAIN_CONF}"
-}
 
-gravar_configuracao() {
-    local now do_ip6="no" item
+    if ! validar_asn "$entrada"; then
+        die "ASN inválido: '${entrada}' (use AS<n> ou apenas o número)"
+    fi
 
-    for item in $UNBOUND_INTERFACE; do
-        [[ "$item" == *:* ]] && do_ip6="yes" && break
+    asn_num="${entrada,,}"
+    asn_num="${asn_num#as}"
+    ASN="$((10#$asn_num))"
+
+    avisar_terminal "Consultando blocos IPv4/IPv6 anunciados por AS${ASN}..."
+    log "Consulta BGP para AS${ASN}"
+    UNBOUND_ASN_PREFIXES="$(buscar_blocos_asn "AS${ASN}")"
+
+    local v4=0 v6=0 p
+    for p in $UNBOUND_ASN_PREFIXES; do
+        [[ "$p" == *:* ]] && v6=$((v6 + 1)) || v4=$((v4 + 1))
     done
 
-    now="$(date '+%Y-%m-%d %H:%M:%S')"
-    mkdir -p "$UNBOUND_CONF_DIR" >>"$LOG_FILE" 2>&1
-    garantir_include
-
-    {
-        echo "# -----------------------------------------------------------------------------"
-        echo "# /etc/unbound/unbound.conf.d/setup-server.conf"
-        echo "# Gerado em : ${now}"
-        echo "# Gerado por: ${SCRIPT_NAME} (Setup_Server)"
-        echo "# Backup    : ${UNBOUND_BACKUP_DIR}"
-        echo "# -----------------------------------------------------------------------------"
-        echo "server:"
-        echo "    verbosity: 1"
-        echo "    port: ${UNBOUND_PORT}"
-        for item in $UNBOUND_INTERFACE; do
-            echo "    interface: ${item}"
-        done
-        echo "    do-ip4: yes"
-        echo "    do-ip6: ${do_ip6}"
-        echo "    do-udp: yes"
-        echo "    do-tcp: yes"
-        echo "    hide-identity: yes"
-        echo "    hide-version: yes"
-        echo "    harden-glue: yes"
-        echo "    harden-dnssec-stripped: yes"
-        echo "    prefetch: yes"
-        echo "    cache-min-ttl: 0"
-        echo "    cache-max-ttl: 86400"
-        echo "    msg-cache-size: 16m"
-        echo "    rrset-cache-size: 32m"
-        echo "    num-threads: 1"
-        for item in $UNBOUND_ACCESS; do
-            echo "    access-control: ${item} allow"
-        done
-
-        if [[ -n "$UNBOUND_FORWARD" ]]; then
-            echo
-            echo "forward-zone:"
-            echo '    name: "."'
-            for item in $UNBOUND_FORWARD; do
-                echo "    forward-addr: ${item}"
-            done
-        fi
-    } >"$SETUP_CONF"
-
-    chmod 644 "$SETUP_CONF"
-    log "Configuração gravada em ${SETUP_CONF}"
-
-    if [[ -n "$UNBOUND_BLOCK_DOMAINS" ]]; then
-        {
-            echo "# Lista de bloqueio gerada por ${SCRIPT_NAME} em ${now}"
-            for item in $UNBOUND_BLOCK_DOMAINS; do
-                echo "local-zone: \"${item}\" always_nxdomain"
-            done
-        } >"$BLOCKLIST_CONF"
-        chmod 644 "$BLOCKLIST_CONF"
-        log "Blocklist gravada em ${BLOCKLIST_CONF} ($(printf '%s' "$UNBOUND_BLOCK_DOMAINS" | wc -w) domínios)"
-    elif [[ -f "$BLOCKLIST_CONF" ]]; then
-        rm -f "$BLOCKLIST_CONF"
-        log "Blocklist anterior removida (${BLOCKLIST_CONF})"
+    if (( v4 + v6 > 0 )); then
+        avisar_terminal "AS${ASN}: ${v4} bloco(s) IPv4 e ${v6} bloco(s) IPv6 liberados no Unbound"
+        log "Blocos AS${ASN}: ${v4} IPv4, ${v6} IPv6"
+    else
+        avisar_terminal "Nenhum bloco encontrado para AS${ASN}; use UNBOUND_ACCESS se precisar liberar redes"
+        log "Aviso: nenhum prefixo obtido para AS${ASN}"
     fi
 }
 
+# -------------------------
+# Etapa 4 - Loopbacks e kernel
+# -------------------------
+configure_loopbacks() {
+    backup_file "/etc/network/interfaces.d/loopback.conf"
+
+    cat > /etc/network/interfaces.d/loopback.conf << EOF
+# Loopback aliases para serviço DNS — gerado por ${SCRIPT_NAME} v${VERSION}
+auto lo:0
+iface lo:0 inet static
+    address ${DNS_LO_IPV4_1}/32
+
+auto lo:1
+iface lo:1 inet static
+    address ${DNS_LO_IPV4_2}/32
+EOF
+
+    if $HAS_IPV6; then
+        cat >> /etc/network/interfaces.d/loopback.conf << EOF
+
+# IPv6 loopbacks
+iface lo inet6 static
+    address ${DNS_LO_IPV6_1}/128
+    address ${DNS_LO_IPV6_2}/128
+EOF
+        run_step_soft "Ativando loopbacks IPv6..." \
+            bash -c "ip -6 addr replace ${DNS_LO_IPV6_1}/128 dev lo; ip -6 addr replace ${DNS_LO_IPV6_2}/128 dev lo" || true
+    fi
+
+    run_step_soft "Subindo lo:0..." ifup lo:0 || true
+    run_step_soft "Subindo lo:1..." ifup lo:1 || true
+    run_step_soft "Ativando loopbacks IPv4..." \
+        bash -c "ip addr replace ${DNS_LO_IPV4_1}/32 dev lo; ip addr replace ${DNS_LO_IPV4_2}/32 dev lo" || true
+
+    for ip in "$DNS_LO_IPV4_1" "$DNS_LO_IPV4_2"; do
+        if ip addr show lo | grep -q "$ip"; then
+            log "Loopback ${ip} ativo"
+        else
+            log "Aviso: loopback ${ip} não detectado — será ativado no próximo boot"
+        fi
+    done
+}
+
+configure_kernel() {
+    backup_file "/etc/sysctl.d/99-isp-tuning.conf"
+
+    cat > /etc/sysctl.d/99-isp-tuning.conf << SYSCTL
+# ISP Tuning — ${SCRIPT_NAME}
+vm.swappiness=10
+vm.vfs_cache_pressure=50
+
+net.core.rmem_max=2147483647
+net.core.wmem_max=2147483647
+net.ipv4.tcp_rmem=4096 87380 2147483647
+net.ipv4.tcp_wmem=4096 65536 2147483647
+
+net.netfilter.nf_conntrack_max=${CONNTRACK_MAX}
+
+net.ipv4.ip_forward=1
+net.ipv6.conf.all.forwarding=1
+
+net.ipv4.conf.all.rp_filter=1
+net.ipv4.conf.default.rp_filter=1
+net.ipv4.conf.all.accept_redirects=0
+net.ipv6.conf.all.accept_redirects=0
+net.ipv4.conf.all.send_redirects=0
+SYSCTL
+
+    mkdir -p /etc/modules-load.d /etc/modprobe.d
+    local mod_conf="/etc/modules-load.d/conntrack.conf"
+    if ! grep -q "^nf_conntrack$" "$mod_conf" 2>/dev/null; then
+        echo "nf_conntrack" >> "$mod_conf"
+    fi
+    printf 'options nf_conntrack hashsize=%s\n' "$CONNTRACK_BUCKETS" \
+        > /etc/modprobe.d/setup-conntrack.conf
+
+    run_step_soft "Carregando nf_conntrack..." modprobe nf_conntrack || true
+    run_step_soft "Aplicando sysctl..." bash -c 'sysctl --system > /dev/null 2>&1' || true
+}
+
+# -------------------------
+# Etapa 5 - NTPsec
+# -------------------------
+configure_ntp() {
+    if [[ -f /etc/ntpsec/ntp.conf ]] && grep -q '^# >>> NTPSEC START' /etc/ntpsec/ntp.conf; then
+        log "Configuração NTPsec gerenciada pelo módulo NTP preservada"
+        return 0
+    fi
+
+    backup_file "/etc/ntpsec/ntp.conf"
+    cat > /etc/ntpsec/ntp.conf << 'NTP'
+# Configuração NTPsec de fallback para o DNS recursivo
+driftfile /var/lib/ntpsec/ntp.drift
+leapfile /usr/share/zoneinfo/leap-seconds.list
+
+server a.st1.ntp.br iburst
+server b.st1.ntp.br iburst
+server c.st1.ntp.br iburst
+server d.st1.ntp.br iburst
+server 200.160.7.186 iburst
+
+restrict default kod nomodify nopeer noquery limited
+restrict 127.0.0.1
+restrict ::1
+NTP
+
+    run_step_soft "Habilitando NTPsec no boot..." systemctl enable ntpsec || true
+    run_step_soft "Reiniciando NTPsec..." systemctl restart ntpsec || true
+}
+
+# -------------------------
+# Etapa 6 - Unbound
+# -------------------------
+write_unbound_fragment() {
+    local nome="$1" destino="${UNBOUND_CONF_DIR}/${nome}"
+    backup_file "$destino"
+    cat > "$destino"
+    chmod 644 "$destino"
+}
+
+configure_unbound() {
+    local iface_ipv6="" outgoing_ipv6="" acl_ipv6="" do_ip6="no"
+    local legado="${UNBOUND_CONF_DIR}/setup.conf"
+    local extra_acl=""
+
+    mkdir -p "$UNBOUND_CONF_DIR" /var/log/unbound /var/lib/unbound
+    touch /var/log/unbound/unbound.log "$BLOCKLIST_FILE"
+    chown -R unbound:unbound /var/log/unbound/ /var/lib/unbound/
+
+    if [[ -f "$legado" ]]; then
+        backup_file "$legado"
+        rm -f "$legado"
+        log "Configuração monolítica antiga removida: ${legado}"
+    fi
+
+    if ! grep -Eq '^[[:space:]]*include:[[:space:]]+.*unbound\.conf\.d' "$UNBOUND_MAIN_CONF" 2>>"$LOG_FILE"; then
+        printf '\ninclude: "/etc/unbound/unbound.conf.d/*.conf"\n' >>"$UNBOUND_MAIN_CONF"
+        log "include de unbound.conf.d adicionado a ${UNBOUND_MAIN_CONF}"
+    fi
+
+    run_step_soft "Baixando root hints..." \
+        wget -q -O /etc/unbound/named.cache https://www.internic.net/domain/named.cache || true
+
+    cat > /etc/logrotate.d/unbound << 'LOGROTATE'
+/var/log/unbound/unbound.log {
+    weekly
+    missingok
+    rotate 4
+    compress
+    notifempty
+    create 640 unbound unbound
+    postrotate
+        systemctl kill -s HUP unbound.service 2>/dev/null || true
+    endscript
+}
+LOGROTATE
+
+    if $HAS_IPV6; then
+        do_ip6="yes"
+        iface_ipv6="
+    interface: ::1
+    interface: ${DNS_LO_IPV6_1}
+    interface: ${DNS_LO_IPV6_2}"
+        outgoing_ipv6="
+    outgoing-interface: ${ipv6_address}"
+        acl_ipv6="
+    access-control: ::1/128 allow
+    access-control: ${DNS_LO_IPV6_1}/128 allow
+    access-control: ${DNS_LO_IPV6_2}/128 allow
+    access-control: ${IPV6_PREFIX} allow
+    access-control: ::/0 refuse"
+    fi
+
+    write_unbound_fragment "10-network.conf" << EOF
+# Gerenciado por ${SCRIPT_NAME} — não edite manualmente
+# 10-network.conf — interfaces, protocolos e interface de saída
+server:
+    interface: 127.0.0.1
+    interface: ${DNS_LO_IPV4_1}
+    interface: ${DNS_LO_IPV4_2}${iface_ipv6}
+    interface-automatic: no
+
+    outgoing-interface: ${ipv4_address}${outgoing_ipv6}
+
+    do-ip4: yes
+    do-ip6: ${do_ip6}
+    do-udp: yes
+    do-tcp: yes
+    deny-any: yes
+EOF
+
+    # Blocos anunciados pelo ASN do provedor + redes extras configuradas
+    local -a extras=()
+    local p extra_lines=""
+    read -r -a extras <<< "$(normalizar_lista "${UNBOUND_ASN_PREFIXES} ${UNBOUND_ACCESS:-}")"
+    for p in "${extras[@]}"; do
+        if validar_cidr "$p"; then
+            extra_lines+="${p}"$'\n'
+        else
+            log "Aviso: CIDR ignorado no access-control: ${p}"
+        fi
+    done
+    extra_acl="$(printf '%s' "$extra_lines" \
+        | awk 'NF && !seen[$1]++ { printf "    access-control: %s allow\n", $1 }')"
+
+    write_unbound_fragment "20-acl.conf" << EOF
+# Gerenciado por ${SCRIPT_NAME} — não edite manualmente
+# 20-acl.conf — controle de acesso às consultas (inclui blocos do ASN)
+server:
+    access-control: 127.0.0.1/32        allow
+    access-control: ${DNS_LO_IPV4_1}/32 allow
+    access-control: ${DNS_LO_IPV4_2}/32 allow
+    access-control: ${ipv4_address}/${IPV4_PREFIX} allow
+    access-control: 100.64.0.0/10       allow
+    access-control: 192.168.0.0/16      allow
+    access-control: 172.16.0.0/12       allow
+    access-control: 10.0.0.0/8          allow
+${extra_acl}    access-control: 0.0.0.0/0           refuse${acl_ipv6}
+EOF
+
+    write_unbound_fragment "30-performance.conf" << EOF
+# Gerenciado por ${SCRIPT_NAME} — não edite manualmente
+# 30-performance.conf — threads, sockets, buffers e caches
+server:
+    num-threads: ${UNBOUND_THREADS}
+
+    outgoing-range: 8192
+    outgoing-num-tcp: 1024
+    incoming-num-tcp: 2048
+    so-rcvbuf: 4m
+    so-sndbuf: 4m
+
+    edns-buffer-size: 1232
+    msg-cache-size: ${UNBOUND_MSG_CACHE}
+    msg-cache-slabs: ${UNBOUND_SLABS}
+    num-queries-per-thread: 4096
+    rrset-cache-size: ${UNBOUND_RRSET_CACHE}
+    rrset-cache-slabs: ${UNBOUND_SLABS}
+    infra-cache-slabs: ${UNBOUND_SLABS}
+    key-cache-slabs: ${UNBOUND_SLABS}
+EOF
+
+    write_unbound_fragment "40-logging.conf" << EOF
+# Gerenciado por ${SCRIPT_NAME} — não edite manualmente
+# 40-logging.conf — logs e estatísticas
+server:
+    verbosity: 1
+    logfile: "/var/log/unbound/unbound.log"
+    use-syslog: no
+    log-time-ascii: yes
+    log-queries: no
+    statistics-interval: 0
+    statistics-cumulative: no
+    extended-statistics: yes
+EOF
+
+    local root_hints=""
+    if [[ -s /etc/unbound/named.cache ]]; then
+        root_hints='    root-hints: "/etc/unbound/named.cache"'
+    fi
+
+    write_unbound_fragment "50-paths.conf" << EOF
+# Gerenciado por ${SCRIPT_NAME} — não edite manualmente
+# 50-paths.conf — chroot, usuário, diretórios e root hints
+server:
+    chroot: ""
+    username: "unbound"
+    directory: "/etc/unbound"
+    pidfile: "/var/run/unbound.pid"
+${root_hints}
+EOF
+
+    write_unbound_fragment "60-dnssec.conf" << EOF
+# Gerenciado por ${SCRIPT_NAME} — não edite manualmente
+# 60-dnssec.conf — validação DNSSEC
+server:
+    module-config: "respip validator iterator"
+    val-clean-additional: yes
+    val-log-level: 1
+EOF
+
+    write_unbound_fragment "70-resolver.conf" << EOF
+# Gerenciado por ${SCRIPT_NAME} — não edite manualmente
+# 70-resolver.conf — comportamento do resolvedor
+server:
+    hide-identity: yes
+    hide-version: yes
+    unwanted-reply-threshold: 10000000
+    prefetch: yes
+    prefetch-key: yes
+    rrset-roundrobin: yes
+    minimal-responses: yes
+EOF
+
+    write_unbound_fragment "80-blocklist.conf" << EOF
+# Gerenciado por ${SCRIPT_NAME} — não edite manualmente
+# 80-blocklist.conf — include da blocklist local
+server:
+    include: ${BLOCKLIST_FILE}
+EOF
+
+    write_unbound_fragment "90-auth-zone-root.conf" << EOF
+# Gerenciado por ${SCRIPT_NAME} — não edite manualmente
+# 90-auth-zone-root.conf — zona autoritativa da raiz (AXFR/IXFR)
+auth-zone:
+    name: "."
+    master: "b.root-servers.net"
+    master: "c.root-servers.net"
+    master: "f.root-servers.net"
+    master: "g.root-servers.net"
+    master: "k.root-servers.net"
+    master: "lax.xfr.dns.icann.org"
+    master: "iad.xfr.dns.icann.org"
+    fallback-enabled: yes
+    for-downstream: no
+    for-upstream: yes
+    zonefile: "/var/lib/unbound/root.zone"
+EOF
+
+    log "Fragmentos do Unbound gravados em ${UNBOUND_CONF_DIR}"
+}
+
+# -------------------------
+# Etapa 7 - resolv.conf
+# -------------------------
+configure_resolv() {
+    backup_file "/etc/resolv.conf"
+    rm -f /etc/resolv.conf
+
+    {
+        echo "# Gerenciado por ${SCRIPT_NAME}"
+        echo "nameserver 127.0.0.1"
+        if $HAS_IPV6; then echo "nameserver ::1"; fi
+        echo "options edns0 trust-ad"
+    } > /etc/resolv.conf
+
+    if [[ -f /etc/dhcp/dhclient.conf ]]; then
+        if ! grep -q "supersede domain-name-servers" /etc/dhcp/dhclient.conf; then
+            echo 'supersede domain-name-servers 127.0.0.1;' >> /etc/dhcp/dhclient.conf
+        fi
+    fi
+    log "/etc/resolv.conf ajustado para 127.0.0.1"
+}
+
+# -------------------------
+# Etapa 8 - BGP / FRR
+# -------------------------
+configure_bgp() {
+    if [[ -z "$ASN" ]]; then
+        log "ASN não informado — configuração BGP ignorada"
+        return 0
+    fi
+
+    backup_file "/etc/frr/frr.conf"
+    backup_file "/etc/frr/daemons"
+
+    local rpki_bloco tmp_frr
+    rpki_bloco="$(mktemp)"
+    extrair_bloco_rpki /etc/frr/frr.conf > "$rpki_bloco"
+
+    sed -i 's/^bgpd=no$/bgpd=yes/' /etc/frr/daemons
+    if ! grep -q "^vtysh_enable=yes" /etc/frr/daemons; then
+        sed -i 's/^vtysh_enable=no$/vtysh_enable=yes/' /etc/frr/daemons \
+            || echo "vtysh_enable=yes" >> /etc/frr/daemons
+    fi
+
+    tmp_frr="$(mktemp)"
+    local v6_neighbor="" v6_af="" v6_prefix_lists=""
+    if $HAS_IPV6; then
+        v6_neighbor=" neighbor ${ipv6_gateway} remote-as ${ASN}
+ neighbor ${ipv6_gateway} description IBGP-V6
+ !"
+        v6_af="
+ !
+ address-family ipv6 unicast
+  redistribute kernel
+  redistribute connected
+  redistribute static
+  neighbor ${ipv6_gateway} activate
+  neighbor ${ipv6_gateway} prefix-list IBGP-V6-IN in
+  neighbor ${ipv6_gateway} prefix-list IBGP-V6-OUT out
+ exit-address-family"
+        v6_prefix_lists="
+!
+ipv6 prefix-list IBGP-V6-IN seq 10 deny any
+ipv6 prefix-list IBGP-V6-OUT seq 10 permit ${DNS_LO_IPV6_1}/128 le 128
+ipv6 prefix-list IBGP-V6-OUT seq 20 permit ${DNS_LO_IPV6_2}/128 le 128
+ipv6 prefix-list IBGP-V6-OUT seq 999 deny any"
+    fi
+
+    cat > "$tmp_frr" << FRRCONF
+!
+! Gerado por ${SCRIPT_NAME} v${VERSION} — ASN ${ASN}
+!
+router bgp ${ASN}
+ bgp router-id ${ipv4_address}
+ no bgp ebgp-requires-policy
+ neighbor ${ipv4_gateway} remote-as ${ASN}
+ neighbor ${ipv4_gateway} description IBGP-V4
+ !
+${v6_neighbor}
+ address-family ipv4 unicast
+  redistribute kernel
+  redistribute connected
+  redistribute static
+  neighbor ${ipv4_gateway} prefix-list IBGP-V4-IN in
+  neighbor ${ipv4_gateway} prefix-list IBGP-V4-OUT out
+ exit-address-family${v6_af}
+exit
+!
+ip prefix-list IBGP-V4-IN seq 10 deny any
+ip prefix-list IBGP-V4-OUT seq 10 permit ${DNS_LO_IPV4_1}/32 le 32
+ip prefix-list IBGP-V4-OUT seq 20 permit ${DNS_LO_IPV4_2}/32 le 32
+ip prefix-list IBGP-V4-OUT seq 999 deny any${v6_prefix_lists}
+!
+end
+FRRCONF
+
+    if [[ -s "$rpki_bloco" ]]; then
+        local tmp_com_rpki
+        tmp_com_rpki="$(mktemp)"
+        awk -v blk="$rpki_bloco" '
+            { linhas[++n] = $0 }
+            END {
+                ultimo = 0
+                for (i = 1; i <= n; i++) if (linhas[i] == "end") ultimo = i
+                if (ultimo == 0) ultimo = n + 1
+                for (i = 1; i < ultimo; i++) print linhas[i]
+                while ((getline linha < blk) > 0) print linha
+                close(blk)
+                for (i = ultimo; i <= n; i++) print linhas[i]
+            }
+        ' "$tmp_frr" > "$tmp_com_rpki"
+        mv "$tmp_com_rpki" "$tmp_frr"
+        log "Bloco RPKI/ROV existente preservado no frr.conf"
+    fi
+
+    cp "$tmp_frr" /etc/frr/frr.conf
+    chown frr:frr /etc/frr/frr.conf
+    chmod 640 /etc/frr/frr.conf
+    rm -f "$tmp_frr" "$rpki_bloco"
+    log "frr.conf gravado para ASN ${ASN}"
+}
+
+# -------------------------
+# Etapas 9 e 10 - Validação
+# -------------------------
 validar_e_reiniciar() {
     local conflict=""
     if command -v ss >/dev/null 2>&1; then
-        conflict="$(ss -lntup 2>/dev/null | awk -v p=":${UNBOUND_PORT}\$" '$4 ~ p {print $6}')" || true
+        conflict="$(ss -lntup 2>/dev/null | awk '$4 ~ /:53$/ {print $6}')" || true
         if [[ -n "$conflict" ]]; then
-            avisar_terminal "Atenção: porta ${UNBOUND_PORT} já está em uso (${conflict})."
-            log "Aviso: porta ${UNBOUND_PORT} em uso por ${conflict}"
+            log "Aviso: porta 53 em uso por ${conflict}"
         fi
     fi
 
     if ! unbound-checkconf >>"$LOG_FILE" 2>&1; then
-        die "unbound-checkconf falhou. Configuração NÃO foi aplicada; veja ${LOG_FILE}"
+        die "unbound-checkconf reprovou a configuração. O serviço NÃO foi reiniciado."
     fi
     log "unbound-checkconf OK"
 
     systemctl enable unbound >>"$LOG_FILE" 2>&1 || true
-    if ! systemctl restart unbound >>"$LOG_FILE" 2>&1; then
-        die "Falha ao reiniciar o serviço unbound. Veja ${LOG_FILE}"
+    run_step "Reiniciando Unbound..." systemctl restart unbound
+
+    if [[ -n "$ASN" ]]; then
+        run_step "Reiniciando FRR..." systemctl restart frr.service
+        run_step "Habilitando FRR no boot..." systemctl enable frr.service
     fi
-    log_ok "Unbound ativo na porta ${UNBOUND_PORT}"
+    log_ok "Serviços aplicados"
 }
 
-testar_resolucao() {
-    local answer=""
-    if command -v dig >/dev/null 2>&1; then
-        if answer="$(dig @127.0.0.1 -p "$UNBOUND_PORT" +short +time=2 +tries=1 example.com A 2>>"$LOG_FILE" | head -n 1)"; then
-            if [[ -n "$answer" ]]; then
-                log "Teste dig @127.0.0.1 -p ${UNBOUND_PORT} example.com A -> ${answer}"
-                log_ok "Resolução DNS respondendo (${answer})"
+verificacao_final() {
+    local svc status pid all_ok=true
+    local services=(unbound ntpsec irqbalance)
+    [[ -n "$ASN" ]] && services+=(frr)
+
+    for svc in "${services[@]}"; do
+        status="$(systemctl is-active "$svc" 2>/dev/null || echo inativo)"
+        pid="$(systemctl show "$svc" --property=MainPID --value 2>/dev/null || echo -)"
+        log "Serviço ${svc}: ${status} (PID ${pid})"
+        [[ "$status" == "active" ]] || all_ok=false
+        if command -v gum >/dev/null 2>&1; then
+            if [[ "$status" == "active" ]]; then
+                printf "  %s  %-18s %s\n" "$(gum style --foreground 46 "✓")" "$svc" "$(gum style --foreground 245 "active (${pid})")"
             else
-                avisar_terminal "O servidor respondeu, mas sem registro A para example.com (verifique o upstream/firewall)."
-                log "Aviso: dig retornou vazio para example.com A"
+                printf "  %s  %-18s %s\n" "$(gum style --foreground 196 "✗")" "$svc" "$(gum style --foreground 245 "${status}")"
             fi
         else
-            avisar_terminal "Teste de resolução não concluído (verifique firewall/upstream em ${LOG_FILE})."
+            echo -e "  ${GREEN}✓${NC} ${svc}: ${status} (${pid})"
+        fi
+    done
+
+    if command -v dig >/dev/null 2>&1; then
+        local ans
+        if ans="$(dig +short +time=3 @127.0.0.1 google.com A 2>>"$LOG_FILE" | head -n 1)"; then
+            if [[ -n "$ans" ]]; then
+                log "dig @127.0.0.1 google.com A -> ${ans}"
+                log_ok "DNS recursivo respondendo (${ans})"
+            else
+                avisar_terminal "DNS sem resposta para google.com (aguarde ou verifique root hints/firewall)."
+                log "Aviso: dig retornou vazio"
+            fi
+        else
+            avisar_terminal "Teste dig não concluído (veja ${LOG_FILE})."
             log "Aviso: dig falhou"
         fi
-    else
-        avisar_terminal "dig não disponível; pulando teste de resolução."
     fi
+
+    $all_ok || log_error "Algum serviço está inativo: journalctl -xe --no-pager | tail -50"
 }
 
+# -------------------------
+# Execução
+# -------------------------
 main() {
     touch "$LOG_FILE" 2>/dev/null || die "Não foi possível criar ${LOG_FILE}"
     chmod 640 "$LOG_FILE" 2>/dev/null || true
+    init_backup
 
     {
         echo "==============================================================================="
-        echo " Setup_Server :: ${SCRIPT_NAME}"
+        echo " Setup_Server :: ${SCRIPT_NAME} v${VERSION}"
         echo " Iniciado em  : $(date '+%Y-%m-%d %H:%M:%S')"
+        echo " Backups      : ${BACKUP_DIR}"
         echo " Log          : ${LOG_FILE}"
         echo "==============================================================================="
     } >>"$LOG_FILE"
@@ -553,8 +976,8 @@ main() {
     if command -v gum >/dev/null 2>&1; then
         local banner
         banner="$(printf "%s\n%s" \
-            "$(gum style --foreground 39 --bold "🌐  Unbound DNS")" \
-            "$(gum style --foreground 245 "Cache recursivo, forwarding e bloqueio opcional")")"
+            "$(gum style --foreground 39 --bold "🌐  DNS Recursivo  •  Unbound + BGP")" \
+            "$(gum style --foreground 245 "Debian 13 Trixie  •  resolução, ACLs do ASN e FRR")")"
 
         gum style \
             --border rounded \
@@ -564,30 +987,43 @@ main() {
             "$banner"
     fi
 
-    step "Instalando Unbound e dependências"
-    run_step "Instalando unbound, dnsutils e iproute2..." step_apt_install
+    step "Instalando Unbound, FRR e dependências"
+    run_step "Instalando pacotes..." step_packages
 
-    step "Coletando parâmetros de configuração"
-    coletar_configuracao
+    step "Detectando rede e parâmetros do servidor"
+    collect_network_info
 
-    step "Backup da configuração atual"
-    fazer_backup
+    step "Coletando ASN e blocos IPv4/IPv6 do provedor"
+    collect_asn
 
-    step "Gravando configuração do Setup_Server"
-    gravar_configuracao
+    step "Configurando loopbacks e parâmetros de kernel"
+    configure_loopbacks
+    configure_kernel
 
-    step "Validando e reiniciando o serviço"
+    step "Configurando NTPsec"
+    configure_ntp
+
+    step "Gerando fragmentos do Unbound"
+    configure_unbound
+
+    step "Ajustando /etc/resolv.conf"
+    configure_resolv
+
+    step "Configurando BGP (FRR)"
+    configure_bgp
+
+    step "Validando e reiniciando serviços"
     validar_e_reiniciar
 
-    step "Testando resolução DNS"
-    testar_resolucao
+    step "Verificação final de serviços e DNS"
+    verificacao_final
 
-    log_ok "Configuração do Unbound concluída em $(date '+%Y-%m-%d %H:%M:%S')"
+    log_ok "DNS Recursivo concluído em $(date '+%Y-%m-%d %H:%M:%S')"
     printf '[%s] [UNBOUND] [FIM] Concluido com sucesso\n' "$(date '+%Y-%m-%d %H:%M:%S')" >>"$LOG_FILE"
 
     echo
-    avisar_terminal "Config: ${SETUP_CONF}"
-    avisar_terminal "Backup: ${UNBOUND_BACKUP_DIR}"
+    avisar_terminal "Fragmentos: ${UNBOUND_CONF_DIR}"
+    avisar_terminal "Backups: ${BACKUP_DIR}"
     avisar_terminal "Log detalhado: ${LOG_FILE}"
     echo
 }
