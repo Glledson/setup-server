@@ -29,6 +29,8 @@ set -euo pipefail
 #   UNBOUND_PROFILE        - força perfil: compacto|medio|robusto|alto-desempenho
 #   UNBOUND_THREADS, UNBOUND_SLABS, UNBOUND_MSG_CACHE, UNBOUND_RRSET_CACHE,
 #   UNBOUND_OUTGOING_RANGE, UNBOUND_QUERIES_PER_THREAD, UNBOUND_NOFILE,
+#   UNBOUND_OUTGOING_NUM_TCP, UNBOUND_INCOMING_NUM_TCP, UNBOUND_SO_RCVBUF,
+#   UNBOUND_SO_SNDBUF, UNBOUND_KEY_CACHE, UNBOUND_NEG_CACHE, UNBOUND_INFRA_HOSTS
 #   UNBOUND_FORWARD_DOMAINS - domínios específicos encaminhados (padrão: nenhum)
 #   UNBOUND_FORWARD_ADDRS  - resolvedores do forward (padrão: 1.1.1.1 8.8.8.8)
 #   CLIENT_NET, CONNTRACK_MAX, CONNTRACK_BUCKETS
@@ -36,11 +38,9 @@ set -euo pipefail
 # Log completo: /var/log/setup.log
 # ============================================================
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
-[[ "$ROOT_DIR" != "/" ]] && ROOT_DIR="${ROOT_DIR%/}"
 LOG_FILE="/var/log/setup.log"
 export LOG_FILE
+LOG_TAG="UNBOUND"
 SCRIPT_NAME="scripts/services/unbound.sh"
 
 RUN_TS="$(date '+%Y%m%d_%H%M%S')"
@@ -74,7 +74,7 @@ log() {
     local ts
     [[ -n "${LOG_FILE:-}" ]] || LOG_FILE="/var/log/setup.log"
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [UNBOUND] [INFO] %s\n' "$ts" "$*" >>"$LOG_FILE"
+    printf '[%s] [%s] [INFO] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
 }
 export -f log
 
@@ -96,7 +96,7 @@ step() {
 log_ok() {
     local ts
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [UNBOUND] [ OK] %s\n' "$ts" "$*" >>"$LOG_FILE"
+    printf '[%s] [%s] [ OK] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
     if command -v gum >/dev/null 2>&1; then
         gum style --foreground 46 "  ✓ $*"
     else
@@ -123,7 +123,7 @@ erro_ui() {
 log_error() {
     local ts
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [UNBOUND] [ERRO] %s\n' "$ts" "$*" >>"$LOG_FILE"
+    printf '[%s] [%s] [ERRO] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
     echo -e "  ${RED}✗${NC} $*" >&2
 }
 
@@ -138,6 +138,8 @@ run_step() {
     shift
 
     log "Executando: ${title}"
+    # shellcheck disable=SC2016
+    # A expansao e feita pelo bash filho (gum spin)
     if command -v gum >/dev/null 2>&1; then
         if gum spin --spinner dot --title "  ${title}" -- \
             bash -c '"${@:2}" >>"$1" 2>&1' _ "$LOG_FILE" "$@"; then
@@ -154,6 +156,8 @@ run_step_soft() {
     shift
 
     log "Executando (não fatal): ${title}"
+    # shellcheck disable=SC2016
+    # A expansao e feita pelo bash filho (gum spin)
     if command -v gum >/dev/null 2>&1; then
         if gum spin --spinner dot --title "  ${title}" -- \
             bash -c '"${@:2}" >>"$1" 2>&1' _ "$LOG_FILE" "$@"; then
@@ -212,43 +216,33 @@ ask_input() {
     printf '%s' "$out"
 }
 
-ask_yes_no() {
-    local header="$1" default="${2:-n}" resp=""
-    [[ -r /dev/tty ]] || return 1
-
-    while true; do
-        drain_tty
-        printf '  %s [%s]: ' "$header" "$default" > /dev/tty
-        if ! IFS= read -r resp < /dev/tty; then
-            printf '\n' > /dev/tty
-            return 1
-        fi
-        resp="${resp,,}"
-        [[ -z "$resp" ]] && resp="$default"
-        case "$resp" in
-            s|sim|y|yes) return 0 ;;
-            n|nao|não|no) return 1 ;;
-            *) erro_ui "Responda s ou n." ;;
-        esac
-    done
-}
-
 # -------------------------
 # Validações e normalização
 # -------------------------
 validar_cidr() {
-    local v="$1" ip mask
+    local v="$1" ip mask oct
     if [[ "$v" == */* ]]; then
         ip="${v%/*}"
         mask="${v#*/}"
         [[ "$mask" =~ ^[0-9]+$ ]] || return 1
-        if [[ "$ip" == *:* ]]; then
-            (( 10#$mask <= 128 ))
-        else
-            (( 10#$mask <= 32 ))
-        fi
     else
-        [[ "$v" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || [[ "$v" == *:* ]]
+        ip="$v"
+        mask=""
+    fi
+
+    if [[ "$ip" == *:* ]]; then
+        # IPv6: apenas hex, ':' e ponto (forma IPv4-mapeada), com >= 2 ':' ou '::'
+        local colons
+        [[ "$ip" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
+        colons="${ip//[^:]/}"
+        { (( ${#colons} >= 2 )) || [[ "$ip" == *::* ]]; } || return 1
+        [[ -z "$mask" ]] || (( 10#$mask <= 128 ))
+    else
+        [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+        for oct in ${ip//./ }; do
+            (( 10#$oct <= 255 )) || return 1
+        done
+        [[ -z "$mask" ]] || (( 10#$mask <= 32 ))
     fi
 }
 
@@ -312,7 +306,7 @@ extrair_bloco_rpki() {
 # Etapa 2 - Detecção de rede
 # -------------------------
 collect_network_info() {
-    local route_output ipv4_cidr s
+    local route_output ipv4_cidr
 
     route_output="$(ip route show 2>/dev/null)" || true
     PRIMARY_IF="$(echo "$route_output" | awk '/^default/ {print $5; exit}')"
@@ -397,6 +391,11 @@ cache_to_mb() {
 #     e slabs >= num-threads para reduzir contenção de locks.
 calcular_perfil_hardware() {
     local s total_per_thread nofile max_msg_mb msg_mb
+    local ov_range="${UNBOUND_OUTGOING_RANGE:-}" ov_qpt="${UNBOUND_QUERIES_PER_THREAD:-}"
+    local ov_out_tcp="${UNBOUND_OUTGOING_NUM_TCP:-}" ov_in_tcp="${UNBOUND_INCOMING_NUM_TCP:-}"
+    local ov_rbuf="${UNBOUND_SO_RCVBUF:-}" ov_sbuf="${UNBOUND_SO_SNDBUF:-}"
+    local ov_key="${UNBOUND_KEY_CACHE:-}" ov_neg="${UNBOUND_NEG_CACHE:-}"
+    local ov_infra="${UNBOUND_INFRA_HOSTS:-}"
     [[ -n "${CPU_MODEL:-}" ]] || CPU_MODEL="$(uname -m)"
 
     UNBOUND_THREADS="${UNBOUND_THREADS:-$CPU_CORES}"
@@ -475,6 +474,17 @@ calcular_perfil_hardware() {
             die "Perfil UNBOUND_PROFILE inválido: '${UNBOUND_PROFILE}' (use compacto, medio, robusto ou alto-desempenho)"
             ;;
     esac
+
+    # Sobrescritas explícitas via variáveis de ambiente (documentadas no cabeçalho)
+    UNBOUND_OUTGOING_RANGE="${ov_range:-$UNBOUND_OUTGOING_RANGE}"
+    UNBOUND_QUERIES_PER_THREAD="${ov_qpt:-$UNBOUND_QUERIES_PER_THREAD}"
+    UNBOUND_OUTGOING_NUM_TCP="${ov_out_tcp:-$UNBOUND_OUTGOING_NUM_TCP}"
+    UNBOUND_INCOMING_NUM_TCP="${ov_in_tcp:-$UNBOUND_INCOMING_NUM_TCP}"
+    UNBOUND_SO_RCVBUF="${ov_rbuf:-$UNBOUND_SO_RCVBUF}"
+    UNBOUND_SO_SNDBUF="${ov_sbuf:-$UNBOUND_SO_SNDBUF}"
+    UNBOUND_KEY_CACHE="${ov_key:-$UNBOUND_KEY_CACHE}"
+    UNBOUND_NEG_CACHE="${ov_neg:-$UNBOUND_NEG_CACHE}"
+    UNBOUND_INFRA_HOSTS="${ov_infra:-$UNBOUND_INFRA_HOSTS}"
 
     # Teto de segurança: msg + rrset(2x) + caches auxiliares não passam de ~25% da RAM.
     max_msg_mb=$(( TOTAL_MEM_MB * 25 / 100 / 3 ))
@@ -620,6 +630,7 @@ collect_asn() {
 # Etapa 4 - Loopbacks e kernel
 # -------------------------
 configure_loopbacks() {
+    mkdir -p /etc/network/interfaces.d
     backup_file "/etc/network/interfaces.d/loopback.conf"
 
     cat > /etc/network/interfaces.d/loopback.conf << EOF
@@ -1250,7 +1261,7 @@ validar_e_reiniciar() {
     fi
     log "unbound-checkconf OK"
 
-    systemctl enable unbound >>"$LOG_FILE" 2>&1 || true
+    systemctl enable unbound.service >>"$LOG_FILE" 2>&1 || true
     run_step "Reiniciando Unbound..." systemctl restart unbound
 
     if [[ -n "$ASN" ]]; then
@@ -1277,7 +1288,11 @@ verificacao_final() {
                 printf "  %s  %-18s %s\n" "$(gum style --foreground 196 "✗")" "$svc" "$(gum style --foreground 245 "${status}")"
             fi
         else
-            echo -e "  ${GREEN}✓${NC} ${svc}: ${status} (${pid})"
+            if [[ "$status" == "active" ]]; then
+                echo -e "  ${GREEN}✓${NC} ${svc}: ${status} (${pid})"
+            else
+                echo -e "  ${RED}✗${NC} ${svc}: ${status}"
+            fi
         fi
     done
 
@@ -1304,14 +1319,28 @@ verificacao_final() {
 # Execução
 # -------------------------
 main() {
+    local start_time executed_by
+
+    if [[ "${EUID}" -ne 0 ]]; then
+        echo "Este módulo deve ser executado como root." >&2
+        exit 1
+    fi
+
     touch "$LOG_FILE" 2>/dev/null || die "Não foi possível criar ${LOG_FILE}"
     chmod 640 "$LOG_FILE" 2>/dev/null || true
     init_backup
 
+    start_time="$(date '+%Y-%m-%d %H:%M:%S')"
+    executed_by="root (UID ${EUID})"
+    if [[ -n "${SUDO_USER:-}" ]]; then
+        executed_by="root (via sudo de ${SUDO_USER})"
+    fi
+
     {
         echo "==============================================================================="
         echo " Setup_Server :: ${SCRIPT_NAME} v${VERSION}"
-        echo " Iniciado em  : $(date '+%Y-%m-%d %H:%M:%S')"
+        echo " Iniciado em  : ${start_time}"
+        echo " Executado por: ${executed_by}"
         echo " Backups      : ${BACKUP_DIR}"
         echo " Log          : ${LOG_FILE}"
         echo "==============================================================================="
@@ -1362,7 +1391,8 @@ main() {
     verificacao_final
 
     log_ok "DNS Recursivo concluído em $(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [UNBOUND] [FIM] Concluido com sucesso\n' "$(date '+%Y-%m-%d %H:%M:%S')" >>"$LOG_FILE"
+    printf '[%s] [%s] [FIM] DNS Recursivo concluído com sucesso\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$LOG_TAG" >>"$LOG_FILE"
 
     echo
     avisar_terminal "Fragmentos: ${UNBOUND_CONF_DIR}"

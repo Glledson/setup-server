@@ -29,6 +29,9 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 [[ "$ROOT_DIR" != "/" ]] && ROOT_DIR="${ROOT_DIR%/}"
 LOG_FILE="/var/log/setup.log"
+export LOG_FILE
+LOG_TAG="PRE-WORK"
+VERSION="1.0-setup-server"
 SOURCES_LIST="/etc/apt/sources.list"
 SCRIPT_NAME="scripts/pre-work.sh"
 ISSUE_NET_SRC="${ROOT_DIR}/config/issue.net"
@@ -70,14 +73,16 @@ BOLD='\033[1m'
 NC='\033[0m'
 
 # -------------------------
-# Log
+# Log, progresso e UI
 # -------------------------
 # Detalhes vão somente para o log; o terminal mostra só o progresso.
 log() {
     local ts
+    [[ -n "${LOG_FILE:-}" ]] || LOG_FILE="/var/log/setup.log"
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [INFO] %s\n' "$ts" "$*" >>"$LOG_FILE"
+    printf '[%s] [%s] [INFO] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
 }
+export -f log
 
 step() {
     STEP_CURRENT=$((STEP_CURRENT + 1))
@@ -97,7 +102,7 @@ step() {
 log_ok() {
     local ts
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [ OK] %s\n' "$ts" "$*" >>"$LOG_FILE"
+    printf '[%s] [%s] [ OK] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
     if command -v gum >/dev/null 2>&1; then
         gum style --foreground 46 "  ✓ $*"
     else
@@ -105,10 +110,26 @@ log_ok() {
     fi
 }
 
+avisar_terminal() {
+    if command -v gum >/dev/null 2>&1; then
+        gum style --foreground 245 "  → $*"
+    else
+        echo -e "  ${CYAN}→${NC} $*"
+    fi
+}
+
+erro_ui() {
+    if command -v gum >/dev/null 2>&1; then
+        gum style --foreground 196 "  ✗ $*"
+    else
+        echo -e "  ${RED}✗${NC} $*" >&2
+    fi
+}
+
 log_error() {
     local ts
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [ERRO] %s\n' "$ts" "$*" >>"$LOG_FILE"
+    printf '[%s] [%s] [ERRO] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
     echo -e "  ${RED}✗${NC} $*" >&2
 }
 
@@ -125,6 +146,8 @@ run_step() {
     shift
 
     log "Executando: ${title}"
+    # shellcheck disable=SC2016
+    # A expansao e feita pelo bash filho (gum spin)
     if command -v gum >/dev/null 2>&1; then
         if gum spin --spinner dot --title "  ${title}" -- \
             bash -c '"${@:2}" >>"$1" 2>&1' _ "$LOG_FILE" "$@"; then
@@ -311,11 +334,11 @@ configurar_banner_pre_login() {
     else
         cat > /etc/issue.net <<'EOF'
 *******************************************************************************
-*                       ACESSO RESTRITO - SETUP_SERVER                         *
+*                       ACESSO RESTRITO - SETUP_SERVER                        *
 *******************************************************************************
-*  Apenas usuários autorizados podem acessar este servidor.                    *
-*  Atividades são monitoradas e registradas.                                   *
-*  Uso indevido pode causar sanções técnicas e/ou administrativas.             *
+*  Apenas usuários autorizados podem acessar este servidor.                   *
+*  Atividades são monitoradas e registradas.                                  *
+*  Uso indevido pode causar sanções técnicas e/ou administrativas.            *
 *******************************************************************************
 EOF
         log "Banner pré-login gerado do modelo embutido (${ISSUE_NET_SRC} não encontrado)"
@@ -370,7 +393,7 @@ EOF
 set_sshd_option() {
     local key="$1" value="$2"
     local tmp="${SSH_CONFIG}.setup-tmp"
-    local err=""
+    local err_file="${tmp}.err"
 
     if [[ ! -f "$SSH_CONFIG" ]]; then
         die "Arquivo não encontrado: ${SSH_CONFIG} (verifique se o openssh-server está instalado)"
@@ -378,7 +401,7 @@ set_sshd_option() {
 
     # Mantém uma única linha ativa para a opção, comentando duplicatas
     # e preservando os comentários originais do Debian.
-    if ! err="$(awk -v k="$key" -v v="$value" '
+    if ! awk -v k="$key" -v v="$value" '
         BEGIN { done = 0 }
         $0 ~ "^[[:space:]]*" k "[[:space:]]" {
             if (!done) {
@@ -391,11 +414,12 @@ set_sshd_option() {
         }
         { print }
         END { if (!done) print k " " v }
-    ' "$SSH_CONFIG" >"$tmp" 2>&1)"; then
-        printf '%s\n' "$err" >>"$LOG_FILE"
-        rm -f "$tmp" 2>/dev/null || true
-        die "Falha ao processar ${SSH_CONFIG} (opção ${key}): ${err}"
+    ' "$SSH_CONFIG" >"$tmp" 2>"$err_file"; then
+        cat "$err_file" >>"$LOG_FILE"
+        rm -f "$tmp" "$err_file" 2>/dev/null || true
+        die "Falha ao processar ${SSH_CONFIG} (opção ${key})"
     fi
+    rm -f "$err_file"
 
     if ! chmod --reference="$SSH_CONFIG" "$tmp" >>"$LOG_FILE" 2>&1 ||
        ! mv "$tmp" "$SSH_CONFIG" >>"$LOG_FILE" 2>&1; then
@@ -404,18 +428,19 @@ set_sshd_option() {
     fi
 }
 
-# Solicita uma linha diretamente no terminal (/dev/tty).
-# Usa read em vez de gum input: o gum input com --value pode absorver
-# buffers residuais de gum choose/spin e retornar valores corrompidos
-# (ex.: '2229019') sem mostrar o campo na tela.
+# Mesmo padrão de entrada interativa de scripts/services/unbound.sh:
+# descarta bytes bufferizados no TTY antes de ler via read no /dev/tty
+# (gum input pode absorver resíduos de gum choose/spin e corromper a resposta).
+drain_tty() {
+    IFS= read -r -t 0.05 -N 4096 _ </dev/tty 2>/dev/null || true
+}
+
 ask_input() {
-    local header="$1" placeholder="$2" default_value="${3:-}"
+    local header="$1" default_value="${2:-}"
     local out=""
 
     [[ -r /dev/tty ]] || return 1
-
-    # Descarta bytes já bufferizados no TTY (resíduo de menus/spinner anteriores)
-    IFS= read -r -t 0.05 -N 4096 _ </dev/tty 2>/dev/null || true
+    drain_tty
 
     if [[ -n "$default_value" ]]; then
         printf '  %s [%s]: ' "$header" "$default_value" > /dev/tty
@@ -430,14 +455,6 @@ ask_input() {
 
     [[ -z "$out" ]] && out="$default_value"
     printf '%s' "$out"
-}
-
-avisar_terminal() {
-    if command -v gum >/dev/null 2>&1; then
-        gum style --foreground 245 "  → $*"
-    else
-        echo -e "  ${CYAN}→${NC} $*"
-    fi
 }
 
 validar_chave_publica() {
@@ -458,7 +475,7 @@ solicitar_porta_ssh() {
     fi
 
     while true; do
-        if ! entrada="$(ask_input "Porta do SSH (Ex.: 22 ou 2222)" "" "22")"; then
+        if ! entrada="$(ask_input "Porta do SSH (Ex.: 22 ou 2222)" "22")"; then
             die "Sem terminal interativo para perguntar a porta SSH. Defina SSH_PORT=2222 e execute novamente."
         fi
 
@@ -471,11 +488,7 @@ solicitar_porta_ssh() {
             return 0
         fi
 
-        if command -v gum >/dev/null 2>&1; then
-            gum style --foreground 196 "  ✗ Porta inválida: '${entrada}'. Use um número de 1 a 65535."
-        else
-            echo -e "  ${RED}✗${NC} Porta inválida: '${entrada}'. Use um número de 1 a 65535." >&2
-        fi
+        erro_ui "Porta inválida: '${entrada}'. Use um número de 1 a 65535."
     done
 }
 
@@ -520,7 +533,7 @@ adicionar_chave_ssh_root() {
         log "SSH_PUB_KEY definida vazia: adição de chave pulada sem prompt"
     else
         while true; do
-            if ! key="$(ask_input "Chave pública RSA (ou OpenSSH) para root" "" "")"; then
+            if ! key="$(ask_input "Chave pública RSA (ou OpenSSH) para root" "")"; then
                 die "Sem terminal interativo para perguntar a chave SSH. Defina SSH_PUB_KEY e execute novamente."
             fi
 
@@ -530,11 +543,7 @@ adicionar_chave_ssh_root() {
                 break
             fi
 
-            if command -v gum >/dev/null 2>&1; then
-                gum style --foreground 196 "  ✗ Chave inválida. Cole uma chave pública OpenSSH (ex.: ssh-rsa AAAA...) ou Enter para pular."
-            else
-                echo -e "  ${RED}✗${NC} Chave inválida. Use uma chave pública OpenSSH ou Enter para pular." >&2
-            fi
+            erro_ui "Chave inválida. Cole uma chave pública OpenSSH (ex.: ssh-rsa AAAA...) ou Enter para pular."
         done
     fi
 
@@ -545,17 +554,11 @@ adicionar_chave_ssh_root() {
             log_ok "Chave SSH adicionada para root"
         else
             log "Chave SSH já presente em ${authorized_keys}"
-            if command -v gum >/dev/null 2>&1; then
-                gum style --foreground 245 "  → Chave SSH já presente"
-            else
-                echo -e "  ${CYAN}→${NC} Chave SSH já presente"
-            fi
+            avisar_terminal "Chave SSH já presente"
         fi
     else
         log "Adição de chave SSH pulada"
-        if command -v gum >/dev/null 2>&1; then
-            gum style --foreground 245 "  → Adição de chave SSH pulada"
-        fi
+        avisar_terminal "Adição de chave SSH pulada"
     fi
 
     chmod 600 "$authorized_keys"
@@ -566,6 +569,11 @@ adicionar_chave_ssh_root() {
 # -------------------------
 main() {
     local start_time executed_by
+
+    if [[ "${EUID}" -ne 0 ]]; then
+        echo "Este módulo deve ser executado como root." >&2
+        exit 1
+    fi
 
     touch "$LOG_FILE" 2>/dev/null || die "Não foi possível criar ${LOG_FILE}"
     chmod 640 "$LOG_FILE" 2>/dev/null || true
@@ -578,7 +586,7 @@ main() {
 
     {
         echo "==============================================================================="
-        echo " Setup_Server :: ${SCRIPT_NAME}"
+        echo " Setup_Server :: ${SCRIPT_NAME} v${VERSION}"
         echo " Iniciado em  : ${start_time}"
         echo " Executado por: ${executed_by}"
         echo " Log          : ${LOG_FILE}"

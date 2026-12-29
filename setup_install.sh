@@ -23,6 +23,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SETUP_DIR="${SETUP_DIR:-/opt/setup-server}"
 REPO_URL="${SETUP_REPO_URL:-https://github.com/Glledson/setup-server.git}"
 LOG_FILE="/var/log/setup.log"
+export LOG_FILE
 
 # -------------------------
 # Cores (fallback sem gum)
@@ -40,18 +41,35 @@ log_ok()    { echo -e "${GREEN}[  OK]${NC} $*"; }
 log_warn()  { echo -e "${YELLOW}[AVISO]${NC} $*"; }
 log_error() { echo -e "${RED}[ERRO]${NC} $*" >&2; }
 
+# Registra no log compartilhado (/var/log/setup.log) no mesmo padrão dos módulos
+log_file() {
+    printf '[%s] [INFO] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE"
+}
+
 die() {
     log_error "$*"
     exit 1
+}
+
+# Descarta bytes residuais no TTY (menu/spinner anterior) antes de ler
+drain_tty() {
+    if [[ -r /dev/tty ]]; then
+        IFS= read -r -t 0.05 -N 4096 _ </dev/tty 2>/dev/null || true
+    fi
 }
 
 pause() {
     echo
     if command -v gum >/dev/null 2>&1; then
         gum style --foreground 245 "Pressione Enter para continuar..."
-        read -r _ || true
     else
-        read -rp "Pressione Enter para continuar..." _ || true
+        echo -e "  ${DIM}Pressione Enter para continuar...${NC}"
+    fi
+    if [[ -r /dev/tty ]]; then
+        drain_tty
+        IFS= read -r _ </dev/tty 2>/dev/null || true
+    else
+        read -r _ || true
     fi
 }
 
@@ -145,8 +163,6 @@ ensure_git() {
 # Baixa (ou atualiza) o repositório completo no servidor e passa a usar
 # os scripts a partir desse diretório local.
 sync_repository() {
-    touch "$LOG_FILE" 2>/dev/null || true
-
     log_info "Sincronizando repositório em ${SETUP_DIR}..."
 
     if [[ -d "${SETUP_DIR}/.git" ]]; then
@@ -163,8 +179,7 @@ sync_repository() {
     fi
 
     SCRIPT_DIR="$SETUP_DIR"
-    printf '[%s] [INFO] Repositorio sincronizado: %s (%s)\n' \
-        "$(date '+%Y-%m-%d %H:%M:%S')" "$SETUP_DIR" "$REPO_URL" >>"$LOG_FILE"
+    log_file "Repositorio sincronizado: ${SETUP_DIR} (${REPO_URL})"
 }
 
 # -------------------------
@@ -261,11 +276,8 @@ show_in_development() {
             --width 62 \
             "$msg"
     else
-        echo -e "  ${YELLOW}╭──────────────────────────────────────────────╮${NC}"
-        echo -e "  ${YELLOW}│${NC}  ${BOLD}🚧 Em desenvolvimento${NC}                       ${YELLOW}│${NC}"
-        echo -e "  ${YELLOW}│${NC}  A área \"${area_name}\" ainda não está disponível.${NC}"
-        echo -e "  ${YELLOW}│${NC}  ${DIM}Em breve estará pronta para uso.${NC}             ${YELLOW}│${NC}"
-        echo -e "  ${YELLOW}╰──────────────────────────────────────────────╯${NC}"
+        echo -e "  ${YELLOW}[!]${NC} ${BOLD}🚧 Em desenvolvimento${NC}: a área \"${area_name}\" ainda não está disponível."
+        echo -e "      ${DIM}Em breve estará pronta para uso.${NC}"
     fi
     pause
 }
@@ -309,9 +321,10 @@ menu_label() {
 menu_row() {
     local icon="$1" label="$2" tag="${3:-}"
     local row
-    # Remove o variador de emoji (U+FE0F): alguns ícones o trazem e outros
-    # não, o que deslocaria a coluna em 1 caractere no printf.
-    icon="${icon//$'\uFE0F'/}"
+    # Remove o variador de emoji (U+FE0F = EF B8 8F em UTF-8): alguns ícones
+    # o trazem e outros não, o que deslocaria a coluna em 1 célula no printf.
+    # Usa bytes UTF-8 para funcionar independentemente do locale do terminal.
+    icon="${icon//$'\xef\xb8\x8f'/}"
     row="$(printf '%s  %-*s' "$icon" "$MENU_LABEL_WIDTH" "$label")"
     [[ -n "$tag" ]] && row+="  ${tag}"
     printf '%s' "$row"
@@ -326,35 +339,53 @@ print_menu_options() {
     echo
 }
 
+# Menu de escolha única: gum (padrão) ou lista numerada (fallback sem gum).
+# Retorna a linha escolhida na variável global MENU_CHOICE.
+gum_choose_menu() {
+    local header="$1"
+    shift
+    MENU_CHOICE=""
+
+    if command -v gum >/dev/null 2>&1; then
+        MENU_CHOICE="$(gum choose \
+            --cursor "➜ " \
+            --cursor.foreground="39" \
+            --selected.foreground="39" \
+            --header.foreground="245" \
+            --header.bold \
+            --item.foreground="252" \
+            --padding="1 2" \
+            --header "$header" \
+            "$@")" || true
+    else
+        print_menu_options "$@"
+        read -rp "  Opção: " MENU_CHOICE || true
+    fi
+}
+
 # -------------------------
 # Módulos e submenus
 # -------------------------
-run_pre_work() {
-    local script="${SCRIPT_DIR}/scripts/pre-work.sh"
+run_module_script() {
+    local script="$1" descricao="$2"
 
     if [[ ! -f "$script" ]]; then
-        show_in_development "PREPARAR"
+        run_module_placeholder "$descricao"
         return 0
     fi
 
     if ! bash "$script"; then
-        log_warn "O script de preparação encerrou com erro."
+        log_warn "O módulo \"${descricao}\" encerrou com erro. Veja ${LOG_FILE}"
     fi
     pause
 }
 
+run_pre_work() {
+    run_module_script "${SCRIPT_DIR}/scripts/pre-work.sh" "Preparação inicial (PREPARAR)"
+}
+
 run_unbound() {
-    local script="${SCRIPT_DIR}/scripts/services/unbound.sh"
-
-    if [[ ! -f "$script" ]]; then
-        run_module_placeholder "Unbound DNS"
-        return 0
-    fi
-
-    if ! bash "$script"; then
-        log_warn "A configuração do Unbound DNS encerrou com erro."
-    fi
-    pause
+    run_module_script "${SCRIPT_DIR}/scripts/services/unbound.sh" "DNS Recursivo (Unbound + BGP)"
 }
 
 menu_servicos() {
@@ -370,22 +401,8 @@ menu_servicos() {
         show_banner
         show_section_title "SERVIÇOS" "Instalação e configuração de serviços"
 
-        local choice=""
-        if command -v gum >/dev/null 2>&1; then
-            choice=$(gum choose \
-                --cursor "➜ " \
-                --cursor.foreground="39" \
-                --selected.foreground="39" \
-                --header.foreground="245" \
-                --header.bold \
-                --item.foreground="252" \
-                --padding="1 2" \
-                --header "Qual serviço deseja instalar? (selecione apenas 1)" \
-                "${items[@]}") || true
-        else
-            print_menu_options "${items[@]}"
-            read -rp "  Opção: " choice || true
-        fi
+        gum_choose_menu "Qual serviço deseja instalar? (selecione apenas 1)" "${items[@]}"
+        local choice="${MENU_CHOICE}"
 
         case "${choice}" in
             *"DNS Recursivo"*|*"Unbound DNS"*|"1")
@@ -422,22 +439,8 @@ menu_limpeza() {
         show_banner
         show_section_title "LIMPEZA" "Remoção de temporários e manutenção"
 
-        local choice=""
-        if command -v gum >/dev/null 2>&1; then
-            choice=$(gum choose \
-                --cursor "➜ " \
-                --cursor.foreground="39" \
-                --selected.foreground="39" \
-                --header.foreground="245" \
-                --header.bold \
-                --item.foreground="252" \
-                --padding="1 2" \
-                --header "Escolha uma opção:" \
-                "${items[@]}") || true
-        else
-            print_menu_options "${items[@]}"
-            read -rp "  Opção: " choice || true
-        fi
+        gum_choose_menu "Escolha uma opção:" "${items[@]}"
+        local choice="${MENU_CHOICE}"
 
         case "${choice}" in
             *"Remover temporários"*|"1")
@@ -472,22 +475,8 @@ main_menu() {
         show_banner
         show_section_title "Menu principal" "Escolha uma categoria para continuar"
 
-        local choice=""
-        if command -v gum >/dev/null 2>&1; then
-            choice=$(gum choose \
-                --cursor "➜ " \
-                --cursor.foreground="39" \
-                --selected.foreground="39" \
-                --header.foreground="245" \
-                --header.bold \
-                --item.foreground="252" \
-                --padding="1 2" \
-                --header "Selecione uma opção:" \
-                "${items[@]}") || true
-        else
-            print_menu_options "${items[@]}"
-            read -rp "  Opção: " choice || true
-        fi
+        gum_choose_menu "Selecione uma opção:" "${items[@]}"
+        local choice="${MENU_CHOICE}"
 
         case "${choice}" in
             *PREPARAR*|"1")
@@ -531,6 +520,25 @@ main_menu() {
 # Execução
 # -------------------------
 main() {
+    local start_time executed_by
+
+    touch "$LOG_FILE" 2>/dev/null || die "Não foi possível criar ${LOG_FILE}"
+    chmod 640 "$LOG_FILE" 2>/dev/null || true
+
+    start_time="$(date '+%Y-%m-%d %H:%M:%S')"
+    executed_by="root (UID ${EUID})"
+    [[ -n "${SUDO_USER:-}" ]] && executed_by="root (via sudo de ${SUDO_USER})"
+
+    {
+        echo "==============================================================================="
+        echo " Setup_Server :: ${PROJECT_NAME} v${PROJECT_VERSION}"
+        echo " Iniciado em  : ${start_time}"
+        echo " Executado por: ${executed_by}"
+        echo " Repositório  : ${REPO_URL}"
+        echo " Log          : ${LOG_FILE}"
+        echo "==============================================================================="
+    } >>"$LOG_FILE"
+
     clear 2>/dev/null || true
     echo
     if command -v gum >/dev/null 2>&1; then

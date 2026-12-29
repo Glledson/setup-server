@@ -1,0 +1,76 @@
+# Setup_Server
+
+Automação e instalação de serviços para servidores Debian 13 (Trixie), voltada a provedores de internet e técnicos.
+
+Repositório: https://github.com/Glledson/setup-server
+
+## Requisitos
+
+- Root (`sudo` ou login direto)
+- Debian 13 (Trixie) com acesso à internet
+- `sudo`, `gum`, `git` e `curl`: instalados automaticamente se faltarem
+
+## Como usar
+
+```bash
+git clone https://github.com/Glledson/setup-server.git /opt/setup-server
+cd /opt/setup-server
+./setup_install.sh
+```
+
+O script mestre valida o ambiente, sincroniza o repositório em `/opt/setup-server` (`git pull --ff-only`) e apresenta os menus.
+
+## Estrutura
+
+| Arquivo | Função |
+| --- | --- |
+| `setup_install.sh` | Validações, sincronização e menus (`gum`) |
+| `scripts/pre-work.sh` | PREPARAR: sources Debian 13, pacotes, banners e SSH |
+| `scripts/services/unbound.sh` | SERVIÇOS > DNS Recursivo: Unbound + BGP (FRR) |
+| `config/issue.net` | Banner pré-login |
+| `LICENSE` | Licença MIT deste repositório |
+
+## DNS Recursivo (Unbound + BGP)
+
+- Pergunta o ASN do provedor e consulta os blocos IPv4/IPv6 via **RDAP do registro.br** (fallback: RIPEstat e whois RADB).
+- Libera no `access-control` somente os blocos do ASN, com comentário identificador `# [AS<n>] <titular>`.
+- Gera tuning automático baseado em CPU/RAM (wiki BPF + NLnet Labs): threads, slabs, caches, buffers, `LimitNOFILE` e THP.
+- **DNSSEC habilitado**; encaminhamento para `1.1.1.1`/`8.8.8.8` vem **desativado** (ativável só para domínios específicos via `UNBOUND_FORWARD_DOMAINS`).
+- Configuração em `/etc/unbound/unbound.conf.d/*.conf`, validada por `unbound-checkconf` antes do restart.
+- Logs: `/var/log/setup.log` | Backups: `/var/backups/setup-server/`.
+
+Material de estudo: [wiki BPF — DNS Recursivo Anycast Hyperlocal](https://wiki.brasilpeeringforum.org/w/DNS_Recursivo_Anycast_Hyperlocal) e [GTER51 — DNS recursivo anycast](https://ftp.registro.br/pub/gter/gter51/08-DNS-recursivo-anycast.pdf).
+
+## Contato
+
+**Gledsom Oliveira** — [WhatsApp](https://wa.me/558596236704) · [E-mail](gledsom.bash@gmail.com) · [LinkedIn](https://www.linkedin.com/in/gledsom-oliveira/) · [Instagram](https://www.instagram.com/glledson_olliver/)
+
+## Licenças
+
+Este projeto: **MIT** (`LICENSE`).
+
+Software de terceiros utilizado/instalado pelos scripts (licenças dos respectivos projetos; a referência completa de cada pacote Debian está em `/usr/share/doc/<pacote>/copyright`):
+
+| Componente | Licença |
+| --- | --- |
+| Bash, GNU coreutils, sed, grep, awk (gawk/mawk), systemd | GPL-2.0/GPL-3.0, LGPL-2.1+, mawk GPL-2.0 |
+| `git` | GPL-2.0-only |
+| `sudo` | Sudo License (permissiva, tipo ISC) |
+| `gum` (Charmbracelet) | MIT |
+| `curl` | curl license (derivada de MIT) |
+| `wget`, `gnupg`, `whois`, `rsync`, `grc`, `man-db` | GPL-2.0-or-later / GPL-3.0-or-later |
+| `jq`, `fzf` | MIT |
+| `python3` | PSF License |
+| `iproute2`, `ethtool`, `tree` | GPL-2.0-only |
+| `unbound` (NLnet Labs) | BSD-3-Clause |
+| `frr` (FRRouting) | GPL-2.0-or-later (arquivos com SPDX próprio) |
+| `dnsutils` / `bind9-dnsutils` | ISC / MPL-2.0 (BIND 9 moderno) |
+| `openssh-server` | BSD-2-Clause / ISC |
+| `vim` | Vim License (Charityware, compatível com GPL) |
+| `htop`, `mtr-tiny`, `bash-completion` | GPL-2.0-or-later |
+| `bmon` | BSD-2-Clause e MIT |
+| `dnstop` | BSD-3-Clause |
+| `unzip` | Info-ZIP License |
+| `ca-certificates` | MPL-2.0 / Mozilla CA policies |
+
+Fontes de dados externas (RDAP registro.br, RIPEstat, whois RADB) e documentação de referência (Brasil Peering Forum, GTER) pertencem aos respectivos mantenedores e estão sujeitas aos seus termos de uso.
