@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ============================================================
 # Setup_Server - Script mestre de instalação
-# Repositório: setup-new (futuro GitHub)
+# Repositório: https://github.com/Glledson/setup-server
 # ============================================================
 
 # -------------------------
@@ -20,6 +20,9 @@ CONTACT_LINKEDIN="https://www.linkedin.com/in/gledsom-oliveira/"
 CONTACT_INSTAGRAM="https://www.instagram.com/glledson_olliver/"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SETUP_DIR="${SETUP_DIR:-/opt/setup-server}"
+REPO_URL="${SETUP_REPO_URL:-https://github.com/Glledson/setup-server.git}"
+LOG_FILE="/var/log/setup.log"
 
 # -------------------------
 # Cores (fallback sem gum)
@@ -120,6 +123,48 @@ ensure_gum() {
     fi
 
     log_ok "gum instalado com sucesso."
+}
+
+ensure_git() {
+    if command -v git >/dev/null 2>&1; then
+        log_ok "git já está instalado."
+        return 0
+    fi
+
+    log_warn "git não encontrado. Instalando..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    apt-get install -y git
+
+    if ! command -v git >/dev/null 2>&1; then
+        die "Falha ao instalar o git. Verifique a conexão com a internet."
+    fi
+    log_ok "git instalado com sucesso."
+}
+
+# Baixa (ou atualiza) o repositório completo no servidor e passa a usar
+# os scripts a partir desse diretório local.
+sync_repository() {
+    touch "$LOG_FILE" 2>/dev/null || true
+
+    log_info "Sincronizando repositório em ${SETUP_DIR}..."
+
+    if [[ -d "${SETUP_DIR}/.git" ]]; then
+        if ! git -C "$SETUP_DIR" pull --ff-only >>"$LOG_FILE" 2>&1; then
+            die "Não foi possível atualizar ${SETUP_DIR}. Detalhes em ${LOG_FILE}"
+        fi
+        log_ok "Repositório atualizado (git pull)."
+    else
+        mkdir -p "$(dirname "$SETUP_DIR")"
+        if ! git clone --depth 1 "$REPO_URL" "$SETUP_DIR" >>"$LOG_FILE" 2>&1; then
+            die "Não foi possível clonar ${REPO_URL}. Verifique a conexão. Detalhes em ${LOG_FILE}"
+        fi
+        log_ok "Repositório baixado em ${SETUP_DIR}."
+    fi
+
+    SCRIPT_DIR="$SETUP_DIR"
+    printf '[%s] [INFO] Repositorio sincronizado: %s (%s)\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$SETUP_DIR" "$REPO_URL" >>"$LOG_FILE"
 }
 
 # -------------------------
@@ -455,9 +500,16 @@ main() {
     require_debian_13
     ensure_sudo
     ensure_gum
+    ensure_git
 
     echo
     log_ok "Todas as dependências foram validadas."
+    echo
+
+    sync_repository
+
+    echo
+    log_ok "Setup pronto em ${SCRIPT_DIR}."
     sleep 1
 
     main_menu
