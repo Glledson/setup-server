@@ -25,10 +25,25 @@ O script mestre valida o ambiente, sincroniza o repositório em `/opt/setup-serv
 | Arquivo | Função |
 | --- | --- |
 | `setup_install.sh` | Validações, sincronização e menus (`gum`) |
+| `scripts/lib/common.sh` | Biblioteca comum: versão, log, UI, progresso e entrada no TTY |
 | `scripts/pre-work.sh` | PREPARAR: sources Debian 13, pacotes, banners e SSH |
 | `scripts/services/unbound.sh` | SERVIÇOS > DNS Recursivo: Unbound + BGP (FRR) |
 | `config/issue.net` | Banner pré-login |
 | `LICENSE` | Licença MIT deste repositório |
+
+## Versionamento
+
+A versão atual é **`v0.1.1`**, definida em um único lugar: `PROJECT_VERSION` em `scripts/lib/common.sh` (usada pelo menu, cabeçalhos de log e arquivos gerados).
+
+A cada **mudança brusca** (novo recurso, mudança de comportamento, refatoração estrutural ou correção relevante), atualize `PROJECT_VERSION` antes do commit:
+
+| Tipo | Quando | Exemplo |
+| --- | --- | --- |
+| `PATCH` (`0.1.x`) | Correções e ajustes sem mudar comportamento | log, ShellCheck, detecção de sources |
+| `MINOR` (`0.x.0`) | Novo módulo, novo recurso ou mudança de configuração | autotuning, ACL por ASN, biblioteca comum |
+| `MAJOR` (`x.0.0`) | Mudança incompatível com instalações anteriores | novo layout de diretórios, outro SO base |
+
+Checklist de release: mudar `PROJECT_VERSION` → `shellcheck -S style` + `bash -n` nos `.sh` → commit e push.
 
 ## DNS Recursivo (Unbound + BGP)
 

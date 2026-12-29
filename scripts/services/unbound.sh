@@ -38,14 +38,16 @@ set -euo pipefail
 # Log completo: /var/log/setup.log
 # ============================================================
 
-LOG_FILE="/var/log/setup.log"
-export LOG_FILE
 LOG_TAG="UNBOUND"
-export LOG_TAG
-SCRIPT_NAME="scripts/services/unbound.sh"
 
+# Biblioteca comum (log, UI, progresso e entrada no TTY)
+COMMON_LIB="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../lib" && pwd)/common.sh"
+[[ -f "$COMMON_LIB" ]] || { echo "Biblioteca comum não encontrada: ${COMMON_LIB}" >&2; exit 1; }
+# shellcheck source=/dev/null
+. "$COMMON_LIB"
+
+SCRIPT_NAME="scripts/services/unbound.sh"
 RUN_TS="$(date '+%Y%m%d_%H%M%S')"
-VERSION="3.3-setup-server"
 BACKUP_DIR="/var/backups/setup-server/dns-recursivo_${RUN_TS}"
 
 # IPs fixos dos loopbacks DNS
@@ -58,118 +60,23 @@ UNBOUND_CONF_DIR="${UNBOUND_CONF_DIR:-/etc/unbound/unbound.conf.d}"
 UNBOUND_MAIN_CONF="/etc/unbound/unbound.conf"
 BLOCKLIST_FILE="/etc/unbound/bloqueio.conf"
 
+# Consumidos por scripts/lib/common.sh (step)
+# shellcheck disable=SC2034
 STEP_TOTAL=9
+# shellcheck disable=SC2034
 STEP_CURRENT=0
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-CYAN='\033[0;36m'
-YELLOW='\033[1;33m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-# -------------------------
-# Log, progresso e UI
-# -------------------------
-log() {
-    local ts
-    [[ -n "${LOG_FILE:-}" ]] || LOG_FILE="/var/log/setup.log"
-    ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [%s] [INFO] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
-}
-export -f log
-
-step() {
-    STEP_CURRENT=$((STEP_CURRENT + 1))
-    local pct=$(( STEP_CURRENT * 100 / STEP_TOTAL ))
-    local title="$1"
-
-    log "[${STEP_CURRENT}/${STEP_TOTAL} | ${pct}%] ${title}"
-    if command -v gum >/dev/null 2>&1; then
-        printf "  %s  %s\n" \
-            "$(gum style --foreground 39 --bold "[${STEP_CURRENT}/${STEP_TOTAL} | ${pct}%]")" \
-            "$(gum style --foreground 252 "$title")"
-    else
-        echo -e "  ${BOLD}${CYAN}[${STEP_CURRENT}/${STEP_TOTAL} | ${pct}%]${NC} ${title}"
-    fi
-}
-
-log_ok() {
-    local ts
-    ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [%s] [ OK] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
-    if command -v gum >/dev/null 2>&1; then
-        gum style --foreground 46 "  ✓ $*"
-    else
-        echo -e "  ${GREEN}✓${NC} $*"
-    fi
-}
-
-avisar_terminal() {
-    if command -v gum >/dev/null 2>&1; then
-        gum style --foreground 245 "  → $*"
-    else
-        echo -e "  ${CYAN}→${NC} $*"
-    fi
-}
-
-erro_ui() {
-    if command -v gum >/dev/null 2>&1; then
-        gum style --foreground 196 "  ✗ $*"
-    else
-        echo -e "  ${RED}✗${NC} $*" >&2
-    fi
-}
-
-log_error() {
-    local ts
-    ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [%s] [ERRO] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
-    echo -e "  ${RED}✗${NC} $*" >&2
-}
-
-die() {
-    log_error "$*"
-    echo -e "  ${YELLOW}Detalhes completos em: ${LOG_FILE}${NC}" >&2
-    exit 1
-}
-
-run_step() {
-    local title="$1"
-    shift
-
-    log "Executando: ${title}"
-    # shellcheck disable=SC2016
-    # A expansao e feita pelo bash filho (gum spin)
-    if command -v gum >/dev/null 2>&1; then
-        if gum spin --spinner dot --title "  ${title}" -- \
-            bash -c '"${@:2}" >>"$1" 2>&1' _ "$LOG_FILE" "$@"; then
-            return 0
-        fi
-    elif "$@" >>"$LOG_FILE" 2>&1; then
-        return 0
-    fi
-    die "Falha na etapa: ${title}"
-}
-
-run_step_soft() {
-    local title="$1"
-    shift
-
-    log "Executando (não fatal): ${title}"
-    # shellcheck disable=SC2016
-    # A expansao e feita pelo bash filho (gum spin)
-    if command -v gum >/dev/null 2>&1; then
-        if gum spin --spinner dot --title "  ${title}" -- \
-            bash -c '"${@:2}" >>"$1" 2>&1' _ "$LOG_FILE" "$@"; then
-            return 0
-        fi
-    elif "$@" >>"$LOG_FILE" 2>&1; then
-        return 0
-    fi
-    log "Aviso: etapa não fatal falhou: ${title}"
-    return 1
-}
+# Sobrescritas de tuning vindas do ambiente, capturadas uma única vez para
+# que calcular_perfil_hardware() seja idempotente entre chamadas.
+declare -A UNBOUND_ENV_OVERRIDE=()
+for _ov in \
+    UNBOUND_OUTGOING_RANGE UNBOUND_QUERIES_PER_THREAD \
+    UNBOUND_OUTGOING_NUM_TCP UNBOUND_INCOMING_NUM_TCP \
+    UNBOUND_SO_RCVBUF UNBOUND_SO_SNDBUF \
+    UNBOUND_KEY_CACHE UNBOUND_NEG_CACHE UNBOUND_INFRA_HOSTS; do
+    [[ -n "${!_ov:-}" ]] && UNBOUND_ENV_OVERRIDE["$_ov"]="${!_ov}"
+done
+unset _ov
 
 step_packages() {
     local pacote
@@ -188,34 +95,6 @@ step_packages() {
     done
 }
 export -f step_packages
-
-# -------------------------
-# Entrada interativa (/dev/tty)
-# -------------------------
-drain_tty() {
-    IFS= read -r -t 0.05 -N 4096 _ </dev/tty 2>/dev/null || true
-}
-
-ask_input() {
-    local header="$1" default_value="${2:-}" out=""
-
-    [[ -r /dev/tty ]] || return 1
-    drain_tty
-
-    if [[ -n "$default_value" ]]; then
-        printf '  %s [%s]: ' "$header" "$default_value" > /dev/tty
-    else
-        printf '  %s: ' "$header" > /dev/tty
-    fi
-
-    if ! IFS= read -r out < /dev/tty; then
-        printf '\n' > /dev/tty
-        return 1
-    fi
-
-    [[ -z "$out" ]] && out="$default_value"
-    printf '%s' "$out"
-}
 
 # -------------------------
 # Validações e normalização
@@ -391,12 +270,7 @@ cache_to_mb() {
 #   - NLnet Labs Performance Tuning: outgoing-range >= 2 * num-queries-per-thread
 #     e slabs >= num-threads para reduzir contenção de locks.
 calcular_perfil_hardware() {
-    local s total_per_thread nofile max_msg_mb msg_mb
-    local ov_range="${UNBOUND_OUTGOING_RANGE:-}" ov_qpt="${UNBOUND_QUERIES_PER_THREAD:-}"
-    local ov_out_tcp="${UNBOUND_OUTGOING_NUM_TCP:-}" ov_in_tcp="${UNBOUND_INCOMING_NUM_TCP:-}"
-    local ov_rbuf="${UNBOUND_SO_RCVBUF:-}" ov_sbuf="${UNBOUND_SO_SNDBUF:-}"
-    local ov_key="${UNBOUND_KEY_CACHE:-}" ov_neg="${UNBOUND_NEG_CACHE:-}"
-    local ov_infra="${UNBOUND_INFRA_HOSTS:-}"
+    local s total_per_thread nofile max_msg_mb msg_mb ov
     [[ -n "${CPU_MODEL:-}" ]] || CPU_MODEL="$(uname -m)"
 
     UNBOUND_THREADS="${UNBOUND_THREADS:-$CPU_CORES}"
@@ -476,16 +350,12 @@ calcular_perfil_hardware() {
             ;;
     esac
 
-    # Sobrescritas explícitas via variáveis de ambiente (documentadas no cabeçalho)
-    UNBOUND_OUTGOING_RANGE="${ov_range:-$UNBOUND_OUTGOING_RANGE}"
-    UNBOUND_QUERIES_PER_THREAD="${ov_qpt:-$UNBOUND_QUERIES_PER_THREAD}"
-    UNBOUND_OUTGOING_NUM_TCP="${ov_out_tcp:-$UNBOUND_OUTGOING_NUM_TCP}"
-    UNBOUND_INCOMING_NUM_TCP="${ov_in_tcp:-$UNBOUND_INCOMING_NUM_TCP}"
-    UNBOUND_SO_RCVBUF="${ov_rbuf:-$UNBOUND_SO_RCVBUF}"
-    UNBOUND_SO_SNDBUF="${ov_sbuf:-$UNBOUND_SO_SNDBUF}"
-    UNBOUND_KEY_CACHE="${ov_key:-$UNBOUND_KEY_CACHE}"
-    UNBOUND_NEG_CACHE="${ov_neg:-$UNBOUND_NEG_CACHE}"
-    UNBOUND_INFRA_HOSTS="${ov_infra:-$UNBOUND_INFRA_HOSTS}"
+    # Reaplica as sobrescritas originais do ambiente (documentadas no cabeçalho)
+    if (( ${#UNBOUND_ENV_OVERRIDE[@]} > 0 )); then
+        for ov in "${!UNBOUND_ENV_OVERRIDE[@]}"; do
+            printf -v "$ov" '%s' "${UNBOUND_ENV_OVERRIDE[$ov]}"
+        done
+    fi
 
     # Teto de segurança: msg + rrset(2x) + caches auxiliares não passam de ~25% da RAM.
     max_msg_mb=$(( TOTAL_MEM_MB * 25 / 100 / 3 ))
@@ -635,7 +505,7 @@ configure_loopbacks() {
     backup_file "/etc/network/interfaces.d/loopback.conf"
 
     cat > /etc/network/interfaces.d/loopback.conf << EOF
-# Loopback aliases para serviço DNS — gerado por ${SCRIPT_NAME} v${VERSION}
+# Loopback aliases para serviço DNS — gerado por ${SCRIPT_NAME} v${PROJECT_VERSION}
 auto lo:0
 iface lo:0 inet static
     address ${DNS_LO_IPV4_1}/32
@@ -731,7 +601,7 @@ configure_systemd_tuning() {
     mkdir -p "$(dirname "$dropin")"
     backup_file "$dropin"
     cat > "$dropin" << EOF
-# Gerado por ${SCRIPT_NAME} v${VERSION} — perfil ${UNBOUND_PROFILE}
+# Gerado por ${SCRIPT_NAME} v${PROJECT_VERSION} — perfil ${UNBOUND_PROFILE}
 [Service]
 LimitNOFILE=${UNBOUND_NOFILE}
 LimitMEMLOCK=infinity
@@ -1206,7 +1076,7 @@ ipv6 prefix-list IBGP-V6-OUT seq 999 deny any"
 
     cat > "$tmp_frr" << FRRCONF
 !
-! Gerado por ${SCRIPT_NAME} v${VERSION} — ASN ${ASN}
+! Gerado por ${SCRIPT_NAME} v${PROJECT_VERSION} — ASN ${ASN}
 !
 router bgp ${ASN}
  bgp router-id ${ipv4_address}
@@ -1333,32 +1203,9 @@ verificacao_final() {
 # Execução
 # -------------------------
 main() {
-    local start_time executed_by
-
-    if [[ "${EUID}" -ne 0 ]]; then
-        echo "Este módulo deve ser executado como root." >&2
-        exit 1
-    fi
-
-    touch "$LOG_FILE" 2>/dev/null || die "Não foi possível criar ${LOG_FILE}"
-    chmod 640 "$LOG_FILE" 2>/dev/null || true
+    require_root "Este módulo deve ser executado como root."
     init_backup
-
-    start_time="$(date '+%Y-%m-%d %H:%M:%S')"
-    executed_by="root (UID ${EUID})"
-    if [[ -n "${SUDO_USER:-}" ]]; then
-        executed_by="root (via sudo de ${SUDO_USER})"
-    fi
-
-    {
-        echo "==============================================================================="
-        echo " Setup_Server :: ${SCRIPT_NAME} v${VERSION}"
-        echo " Iniciado em  : ${start_time}"
-        echo " Executado por: ${executed_by}"
-        echo " Backups      : ${BACKUP_DIR}"
-        echo " Log          : ${LOG_FILE}"
-        echo "==============================================================================="
-    } >>"$LOG_FILE"
+    init_log "${SCRIPT_NAME}" "Backups      : ${BACKUP_DIR}"
 
     if command -v gum >/dev/null 2>&1; then
         local banner

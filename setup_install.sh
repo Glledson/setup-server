@@ -10,7 +10,6 @@ set -euo pipefail
 # Informações do projeto
 # -------------------------
 PROJECT_NAME="Setup_Server"
-PROJECT_VERSION="0.1.0"
 PROJECT_TAGLINE="Automação e instalação de serviços para servidores"
 PROJECT_DESCRIPTION="Ferramenta para auxiliar provedores de internet e técnicos de áreas próximas na instalação e configuração de serviços em servidores."
 CREATOR_NAME="Gledsom Oliveira"
@@ -22,67 +21,21 @@ CONTACT_INSTAGRAM="https://www.instagram.com/glledson_olliver/"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SETUP_DIR="${SETUP_DIR:-/opt/setup-server}"
 REPO_URL="${SETUP_REPO_URL:-https://github.com/Glledson/setup-server.git}"
-LOG_FILE="/var/log/setup.log"
-export LOG_FILE
 
-# -------------------------
-# Cores (fallback sem gum)
-# -------------------------
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-DIM='\033[2m'
-NC='\033[0m'
+# Biblioteca comum (log, UI, progresso e entrada no TTY)
+COMMON_LIB="${SCRIPT_DIR}/scripts/lib/common.sh"
+[[ -f "$COMMON_LIB" ]] || { echo "Biblioteca comum não encontrada: ${COMMON_LIB}" >&2; exit 1; }
+# shellcheck source=/dev/null
+. "$COMMON_LIB"
 
-log_info()  { echo -e "${CYAN}[INFO]${NC} $*"; }
-log_ok()    { echo -e "${GREEN}[  OK]${NC} $*"; }
-log_warn()  { echo -e "${YELLOW}[AVISO]${NC} $*"; }
-log_error() { echo -e "${RED}[ERRO]${NC} $*" >&2; }
-
-# Registra no log compartilhado (/var/log/setup.log) no mesmo padrão dos módulos
-log_file() {
-    printf '[%s] [INFO] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE"
-}
-
-die() {
-    log_error "$*"
-    exit 1
-}
-
-# Descarta bytes residuais no TTY (menu/spinner anterior) antes de ler
-drain_tty() {
-    if [[ -r /dev/tty ]]; then
-        IFS= read -r -t 0.05 -N 4096 _ </dev/tty 2>/dev/null || true
-    fi
-}
-
-pause() {
-    echo
-    if command -v gum >/dev/null 2>&1; then
-        gum style --foreground 245 "Pressione Enter para continuar..."
-    else
-        echo -e "  ${DIM}Pressione Enter para continuar...${NC}"
-    fi
-    if [[ -r /dev/tty ]]; then
-        drain_tty
-        IFS= read -r _ </dev/tty 2>/dev/null || true
-    else
-        read -r _ || true
-    fi
+log_info() {
+    log "$*"
+    echo -e "${CYAN}[INFO]${NC} $*"
 }
 
 # -------------------------
 # Validações iniciais
 # -------------------------
-require_root() {
-    if [[ "${EUID}" -ne 0 ]]; then
-        die "Este script deve ser executado como root. Use: sudo bash setup_install.sh (ou execute como root)."
-    fi
-    log_ok "Executando como root."
-}
-
 require_debian_13() {
     if [[ ! -f /etc/os-release ]]; then
         die "Não foi possível identificar o sistema operacional (/etc/os-release não encontrado)."
@@ -179,7 +132,7 @@ sync_repository() {
     fi
 
     SCRIPT_DIR="$SETUP_DIR"
-    log_file "Repositorio sincronizado: ${SETUP_DIR} (${REPO_URL})"
+    log "Repositorio sincronizado: ${SETUP_DIR} (${REPO_URL})"
 }
 
 # -------------------------
@@ -520,24 +473,7 @@ main_menu() {
 # Execução
 # -------------------------
 main() {
-    local start_time executed_by
-
-    touch "$LOG_FILE" 2>/dev/null || die "Não foi possível criar ${LOG_FILE}"
-    chmod 640 "$LOG_FILE" 2>/dev/null || true
-
-    start_time="$(date '+%Y-%m-%d %H:%M:%S')"
-    executed_by="root (UID ${EUID})"
-    [[ -n "${SUDO_USER:-}" ]] && executed_by="root (via sudo de ${SUDO_USER})"
-
-    {
-        echo "==============================================================================="
-        echo " Setup_Server :: ${PROJECT_NAME} v${PROJECT_VERSION}"
-        echo " Iniciado em  : ${start_time}"
-        echo " Executado por: ${executed_by}"
-        echo " Repositório  : ${REPO_URL}"
-        echo " Log          : ${LOG_FILE}"
-        echo "==============================================================================="
-    } >>"$LOG_FILE"
+    init_log "${PROJECT_NAME}" "Repositório  : ${REPO_URL}"
 
     clear 2>/dev/null || true
     echo
@@ -550,7 +486,8 @@ main() {
     fi
     echo
 
-    require_root
+    require_root "Este script deve ser executado como root. Use: sudo bash setup_install.sh (ou execute como root)."
+    log_ok "Executando como root."
     require_debian_13
     ensure_sudo
     ensure_gum

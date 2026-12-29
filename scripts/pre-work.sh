@@ -28,17 +28,25 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 [[ "$ROOT_DIR" != "/" ]] && ROOT_DIR="${ROOT_DIR%/}"
-LOG_FILE="/var/log/setup.log"
-export LOG_FILE
+# Consumido por scripts/lib/common.sh (log, init_log)
+# shellcheck disable=SC2034
 LOG_TAG="PRE-WORK"
-export LOG_TAG
-VERSION="1.0-setup-server"
+
+# Biblioteca comum (log, UI, progresso e entrada no TTY)
+COMMON_LIB="${SCRIPT_DIR}/lib/common.sh"
+[[ -f "$COMMON_LIB" ]] || { echo "Biblioteca comum não encontrada: ${COMMON_LIB}" >&2; exit 1; }
+# shellcheck source=/dev/null
+. "$COMMON_LIB"
+
 SOURCES_LIST="/etc/apt/sources.list"
 SCRIPT_NAME="scripts/pre-work.sh"
 ISSUE_NET_SRC="${ROOT_DIR}/config/issue.net"
 SSH_PORT="${SSH_PORT:-}"
 SSH_CONFIG="/etc/ssh/sshd_config"
+# Consumidos por scripts/lib/common.sh (step)
+# shellcheck disable=SC2034
 STEP_TOTAL=10
+# shellcheck disable=SC2034
 STEP_CURRENT=0
 
 PACKAGES=(
@@ -65,100 +73,6 @@ PACKAGES=(
     bind9-dnsutils
     openssh-server
 )
-
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-CYAN='\033[0;36m'
-YELLOW='\033[1;33m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-# -------------------------
-# Log, progresso e UI
-# -------------------------
-# Detalhes vão somente para o log; o terminal mostra só o progresso.
-log() {
-    local ts
-    [[ -n "${LOG_FILE:-}" ]] || LOG_FILE="/var/log/setup.log"
-    ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [%s] [INFO] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
-}
-export -f log
-
-step() {
-    STEP_CURRENT=$((STEP_CURRENT + 1))
-    local pct=$(( STEP_CURRENT * 100 / STEP_TOTAL ))
-    local title="$1"
-
-    log "[${STEP_CURRENT}/${STEP_TOTAL} | ${pct}%] ${title}"
-    if command -v gum >/dev/null 2>&1; then
-        printf "  %s  %s\n" \
-            "$(gum style --foreground 39 --bold "[${STEP_CURRENT}/${STEP_TOTAL} | ${pct}%]")" \
-            "$(gum style --foreground 252 "$title")"
-    else
-        echo -e "  ${BOLD}${CYAN}[${STEP_CURRENT}/${STEP_TOTAL} | ${pct}%]${NC} ${title}"
-    fi
-}
-
-log_ok() {
-    local ts
-    ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [%s] [ OK] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
-    if command -v gum >/dev/null 2>&1; then
-        gum style --foreground 46 "  ✓ $*"
-    else
-        echo -e "  ${GREEN}✓${NC} $*"
-    fi
-}
-
-avisar_terminal() {
-    if command -v gum >/dev/null 2>&1; then
-        gum style --foreground 245 "  → $*"
-    else
-        echo -e "  ${CYAN}→${NC} $*"
-    fi
-}
-
-erro_ui() {
-    if command -v gum >/dev/null 2>&1; then
-        gum style --foreground 196 "  ✗ $*"
-    else
-        echo -e "  ${RED}✗${NC} $*" >&2
-    fi
-}
-
-log_error() {
-    local ts
-    ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    printf '[%s] [%s] [ERRO] %s\n' "$ts" "$LOG_TAG" "$*" >>"$LOG_FILE"
-    echo -e "  ${RED}✗${NC} $*" >&2
-}
-
-die() {
-    log_error "$*"
-    echo -e "  ${YELLOW}Detalhes completos em: ${LOG_FILE}${NC}" >&2
-    exit 1
-}
-
-# Executa um comando enviando toda a saída detalhada para o LOG_FILE;
-# enquanto roda, o gum spin mantém um indicador animado no terminal.
-run_step() {
-    local title="$1"
-    shift
-
-    log "Executando: ${title}"
-    # shellcheck disable=SC2016
-    # A expansao e feita pelo bash filho (gum spin)
-    if command -v gum >/dev/null 2>&1; then
-        if gum spin --spinner dot --title "  ${title}" -- \
-            bash -c '"${@:2}" >>"$1" 2>&1' _ "$LOG_FILE" "$@"; then
-            return 0
-        fi
-    elif "$@" >>"$LOG_FILE" 2>&1; then
-        return 0
-    fi
-    die "Falha na etapa: ${title}"
-}
 
 # -------------------------
 # Etapa 1 - Repositórios
@@ -430,35 +344,6 @@ set_sshd_option() {
     fi
 }
 
-# Mesmo padrão de entrada interativa de scripts/services/unbound.sh:
-# descarta bytes bufferizados no TTY antes de ler via read no /dev/tty
-# (gum input pode absorver resíduos de gum choose/spin e corromper a resposta).
-drain_tty() {
-    IFS= read -r -t 0.05 -N 4096 _ </dev/tty 2>/dev/null || true
-}
-
-ask_input() {
-    local header="$1" default_value="${2:-}"
-    local out=""
-
-    [[ -r /dev/tty ]] || return 1
-    drain_tty
-
-    if [[ -n "$default_value" ]]; then
-        printf '  %s [%s]: ' "$header" "$default_value" > /dev/tty
-    else
-        printf '  %s (Enter para pular): ' "$header" > /dev/tty
-    fi
-
-    if ! IFS= read -r out < /dev/tty; then
-        printf '\n' > /dev/tty
-        return 1
-    fi
-
-    [[ -z "$out" ]] && out="$default_value"
-    printf '%s' "$out"
-}
-
 validar_chave_publica() {
     [[ "$1" =~ ^(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)[[:space:]]+[A-Za-z0-9+/=]+ ]]
 }
@@ -535,7 +420,7 @@ adicionar_chave_ssh_root() {
         log "SSH_PUB_KEY definida vazia: adição de chave pulada sem prompt"
     else
         while true; do
-            if ! key="$(ask_input "Chave pública RSA (ou OpenSSH) para root" "")"; then
+            if ! key="$(ask_input "Chave pública RSA (ou OpenSSH) para root (Enter para pular)" "")"; then
                 die "Sem terminal interativo para perguntar a chave SSH. Defina SSH_PUB_KEY e execute novamente."
             fi
 
@@ -570,30 +455,13 @@ adicionar_chave_ssh_root() {
 # Execução
 # -------------------------
 main() {
-    local start_time executed_by
+    local executed_by
 
-    if [[ "${EUID}" -ne 0 ]]; then
-        echo "Este módulo deve ser executado como root." >&2
-        exit 1
-    fi
-
-    touch "$LOG_FILE" 2>/dev/null || die "Não foi possível criar ${LOG_FILE}"
-    chmod 640 "$LOG_FILE" 2>/dev/null || true
-
-    start_time="$(date '+%Y-%m-%d %H:%M:%S')"
+    require_root "Este módulo deve ser executado como root."
     executed_by="root (UID ${EUID})"
-    if [[ -n "${SUDO_USER:-}" ]]; then
-        executed_by="root (via sudo de ${SUDO_USER})"
-    fi
+    [[ -n "${SUDO_USER:-}" ]] && executed_by="root (via sudo de ${SUDO_USER})"
 
-    {
-        echo "==============================================================================="
-        echo " Setup_Server :: ${SCRIPT_NAME} v${VERSION}"
-        echo " Iniciado em  : ${start_time}"
-        echo " Executado por: ${executed_by}"
-        echo " Log          : ${LOG_FILE}"
-        echo "==============================================================================="
-    } >>"$LOG_FILE"
+    init_log "${SCRIPT_NAME}"
 
     if command -v gum >/dev/null 2>&1; then
         local banner
