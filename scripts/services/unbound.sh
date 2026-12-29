@@ -31,6 +31,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 [[ "$ROOT_DIR" != "/" ]] && ROOT_DIR="${ROOT_DIR%/}"
 LOG_FILE="/var/log/setup.log"
+export LOG_FILE
 SCRIPT_NAME="scripts/services/unbound.sh"
 
 RUN_TS="$(date '+%Y%m%d_%H%M%S')"
@@ -586,8 +587,16 @@ configure_unbound() {
         log "include de unbound.conf.d adicionado a ${UNBOUND_MAIN_CONF}"
     fi
 
-    run_step_soft "Baixando root hints..." \
-        wget -q -O /etc/unbound/named.cache https://www.internic.net/domain/named.cache || true
+    if ! run_step_soft "Baixando root hints..." \
+        wget -q --timeout=10 --tries=2 -O /etc/unbound/named.cache \
+            https://www.internic.net/domain/named.cache; then
+        if [[ -s /usr/share/dns/root.hints ]]; then
+            cp /usr/share/dns/root.hints /etc/unbound/named.cache
+            log "Root hints copiados de /usr/share/dns/root.hints (pacote dns-root-data)"
+        else
+            log "Aviso: root hints indisponíveis; Unbound usará a lista embutida/auth-zone"
+        fi
+    fi
 
     cat > /etc/logrotate.d/unbound << 'LOGROTATE'
 /var/log/unbound/unbound.log {
