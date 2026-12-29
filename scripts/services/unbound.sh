@@ -6,22 +6,32 @@ set -euo pipefail
 # Chamado por: setup_install.sh -> scripts/services/unbound.sh
 # Baseado em: dns-recursivo.sh v3.2 (Debian 13 Trixie)
 #
-# Fluxo único guiado (progresso [n/10 | %]):
+# Fluxo único guiado (progresso [n/9 | %]):
 #   1. Instala Unbound, FRR (repos Debian) e utilitários
-#   2. Detecta interface, IPs, gateway, rede de clientes e tuning
+#   2. Detecta rede e gera perfil de tuning automático por hardware (CPU/RAM)
 #   3. Pergunta o ASN e busca blocos IPv4/IPv6 via RDAP (registro.br)
-#   4. Configura loopbacks DNS e sysctl/conntrack
+#   4. Configura loopbacks DNS, sysctl/conntrack, limites systemd e THP
 #   5. Gera fragmentos do Unbound (inclui access-control do ASN)
 #   6. Ajusta /etc/resolv.conf
 #   7. Configura BGP/FRR (preserva bloco RPKI/ROV)
 #   8. Valida e reinicia os serviços
 #   9. Verificação final (status + dig)
 #
-# Variáveis opcionais (pulam as perguntas correspondentes):
+# Tuning automático (wiki BPF + NLnet Labs):
+#   num-threads = CPUs | slabs = potência de 2 >= threads | rrset = 2 * msg
+#   outgoing-range = 2 * num-queries-per-thread | so-reuseport | serve-expired
+#   LimitNOFILE calculado por thread + THP desabilitado em x86_64
+#
+# Variáveis opcionais (pulamos perguntas / sobrescrevem o autotuning):
 #   UNBOUND_ASN            - ASN do provedor (ex.: AS262123; 0/none = sem BGP)
 #   UNBOUND_ACCESS         - CIDRs extras autorizados no access-control
 #   UNBOUND_CONF_DIR       - diretório de fragmentos do Unbound
-#   CLIENT_NET, UNBOUND_MSG_CACHE, UNBOUND_RRSET_CACHE, CONNTRACK_MAX
+#   UNBOUND_PROFILE        - força perfil: compacto|medio|robusto|alto-desempenho
+#   UNBOUND_THREADS, UNBOUND_SLABS, UNBOUND_MSG_CACHE, UNBOUND_RRSET_CACHE,
+#   UNBOUND_OUTGOING_RANGE, UNBOUND_QUERIES_PER_THREAD, UNBOUND_NOFILE,
+#   UNBOUND_FORWARD_DOMAINS - domínios específicos encaminhados (padrão: nenhum)
+#   UNBOUND_FORWARD_ADDRS  - resolvedores do forward (padrão: 1.1.1.1 8.8.8.8)
+#   CLIENT_NET, CONNTRACK_MAX, CONNTRACK_BUCKETS
 #
 # Log completo: /var/log/setup.log
 # ============================================================
@@ -34,7 +44,7 @@ export LOG_FILE
 SCRIPT_NAME="scripts/services/unbound.sh"
 
 RUN_TS="$(date '+%Y%m%d_%H%M%S')"
-VERSION="3.2-setup-server"
+VERSION="3.3-setup-server"
 BACKUP_DIR="/var/backups/setup-server/dns-recursivo_${RUN_TS}"
 
 # IPs fixos dos loopbacks DNS
@@ -261,6 +271,19 @@ normalizar_lista() {
     printf '%s' "$out"
 }
 
+# Remove caracteres que quebrariam um comentário de configuração
+sanitizar_rotulo() {
+    local s="$1"
+    s="${s//$'\r'/ }"
+    s="${s//$'\n'/ }"
+    s="${s//$'\t'/ }"
+    s="${s//#/ }"
+    s="${s//\"/ }"
+    s="${s//\'/ }"
+    s="$(printf '%s' "$s" | tr -s ' ' | sed 's/^ *//; s/ *$//')"
+    printf '%s' "${s:0:64}"
+}
+
 # -------------------------
 # Backups
 # -------------------------
@@ -326,28 +349,10 @@ except Exception:
     fi
 
     CPU_CORES="$(nproc 2>/dev/null || echo 1)"
-    UNBOUND_THREADS=$(( CPU_CORES > 8 ? 8 : CPU_CORES ))
-    s=1
-    while (( s < UNBOUND_THREADS )); do s=$(( s * 2 )); done
-    UNBOUND_SLABS=$(( s > 8 ? 8 : s ))
-
+    CPU_MODEL="$(grep -m1 '^model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')"
+    [[ -n "$CPU_MODEL" ]] || CPU_MODEL="$(uname -m)"
     TOTAL_MEM_MB="$(awk '/^MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null)"
     [[ -n "$TOTAL_MEM_MB" && "$TOTAL_MEM_MB" -gt 0 ]] || TOTAL_MEM_MB=4096
-
-    local msg_cache=$(( TOTAL_MEM_MB * 15 / 100 ))
-    if (( msg_cache < 256 )); then msg_cache=256; fi
-    if (( msg_cache > 4096 )); then msg_cache=4096; fi
-    UNBOUND_MSG_CACHE="${UNBOUND_MSG_CACHE:-${msg_cache}m}"
-
-    local rrset_cache=$(( TOTAL_MEM_MB * 10 / 100 ))
-    if (( rrset_cache < 128 )); then rrset_cache=128; fi
-    if (( rrset_cache > 2048 )); then rrset_cache=2048; fi
-    UNBOUND_RRSET_CACHE="${UNBOUND_RRSET_CACHE:-${rrset_cache}m}"
-
-    CONNTRACK_MAX="${CONNTRACK_MAX:-$(( TOTAL_MEM_MB * 1024 / 2 ))}"
-    if (( CONNTRACK_MAX < 1048576 )); then CONNTRACK_MAX=1048576; fi
-    if (( CONNTRACK_MAX > 10485760 )); then CONNTRACK_MAX=10485760; fi
-    CONNTRACK_BUCKETS="${CONNTRACK_BUCKETS:-$(( CONNTRACK_MAX / 8 ))}"
 
     CLIENT_NET="${CLIENT_NET:-}"
     ipv4_cidr="$(ip -4 -o addr show dev "$PRIMARY_IF" | awk '/inet /{print $4; exit}' || true)"
@@ -359,12 +364,146 @@ except Exception:
 
     log "Interface=${PRIMARY_IF} IPv4=${ipv4_address}/${IPV4_PREFIX} GW=${ipv4_gateway}"
     log "IPv6=${ipv6_address:-nao} GW6=${ipv6_gateway:-nao} Prefixo6=${IPV6_PREFIX:-nao}"
-    log "CPUs=${CPU_CORES} threads=${UNBOUND_THREADS} slabs=${UNBOUND_SLABS} RAM=${TOTAL_MEM_MB}MB"
-    log "cache msg=${UNBOUND_MSG_CACHE} rrset=${UNBOUND_RRSET_CACHE} conntrack=${CONNTRACK_MAX}/${CONNTRACK_BUCKETS}"
+    log "Hardware detectado: CPUs=${CPU_CORES} RAM=${TOTAL_MEM_MB}MB modelo=${CPU_MODEL:-desconhecido}"
     log "CLIENT_NET=${CLIENT_NET:-nao detectada}"
 
+    calcular_perfil_hardware
+
     avisar_terminal "${PRIMARY_IF}: ${ipv4_address}/${IPV4_PREFIX} (GW ${ipv4_gateway})${HAS_IPV6:+ | IPv6 ${ipv6_address}}"
-    avisar_terminal "Unbound: ${UNBOUND_THREADS} threads | cache ${UNBOUND_MSG_CACHE}/${UNBOUND_RRSET_CACHE} | clientes ${CLIENT_NET:-padrão}"
+    avisar_terminal "Perfil ${UNBOUND_PROFILE}: ${UNBOUND_THREADS} threads | cache ${UNBOUND_MSG_CACHE}/${UNBOUND_RRSET_CACHE} | clientes ${CLIENT_NET:-padrão}"
+}
+
+# Converte valor de cache Unbound (ex.: 512m, 1g) para MB inteiros.
+cache_to_mb() {
+    local v="${1,,}" n
+    n="${v%[kmg]}"
+    [[ "$n" =~ ^[0-9]+$ ]] || return 1
+    case "$v" in
+        *g) echo $(( n * 1024 )) ;;
+        *m) echo "$n" ;;
+        *k) echo $(( (n + 1023) / 1024 )) ;;
+        *)  echo $(( (n + 1048575) / 1048576 )) ;;
+    esac
+}
+
+# -------------------------
+# Etapa 2 - Autotuning por hardware
+# -------------------------
+# Referências:
+#   - wiki BPF (DNS Recursivo Anycast Hyperlocal): num-threads = CPUs,
+#     slabs = potência de 2 próxima, rrset = 2 * msg, outgoing-range = 8192,
+#     num-queries-per-thread = 4096, so-rcvbuf/sndbuf = 4m/8m, so-reuseport.
+#   - NLnet Labs Performance Tuning: outgoing-range >= 2 * num-queries-per-thread
+#     e slabs >= num-threads para reduzir contenção de locks.
+calcular_perfil_hardware() {
+    local s total_per_thread nofile max_msg_mb msg_mb
+    [[ -n "${CPU_MODEL:-}" ]] || CPU_MODEL="$(uname -m)"
+
+    UNBOUND_THREADS="${UNBOUND_THREADS:-$CPU_CORES}"
+    (( UNBOUND_THREADS > 32 )) && UNBOUND_THREADS=32
+    (( UNBOUND_THREADS < 1 )) && UNBOUND_THREADS=1
+
+    if [[ -z "${UNBOUND_SLABS:-}" ]]; then
+        s=1
+        while (( s < UNBOUND_THREADS )); do s=$(( s * 2 )); done
+        UNBOUND_SLABS=$s
+    fi
+
+    UNBOUND_PROFILE="${UNBOUND_PROFILE:-}"
+    if [[ -z "$UNBOUND_PROFILE" ]]; then
+        if (( CPU_CORES <= 2 || TOTAL_MEM_MB <= 2048 )); then
+            UNBOUND_PROFILE="compacto"
+        elif (( CPU_CORES <= 4 || TOTAL_MEM_MB <= 8192 )); then
+            UNBOUND_PROFILE="medio"
+        elif (( CPU_CORES <= 15 || TOTAL_MEM_MB <= 32768 )); then
+            UNBOUND_PROFILE="robusto"
+        else
+            UNBOUND_PROFILE="alto-desempenho"
+        fi
+    fi
+
+    case "$UNBOUND_PROFILE" in
+        compacto)
+            UNBOUND_MSG_CACHE_MB=64
+            UNBOUND_OUTGOING_RANGE=2048
+            UNBOUND_QUERIES_PER_THREAD=1024
+            UNBOUND_OUTGOING_NUM_TCP=128
+            UNBOUND_INCOMING_NUM_TCP=256
+            UNBOUND_SO_RCVBUF="1m"
+            UNBOUND_SO_SNDBUF="1m"
+            UNBOUND_KEY_CACHE="16m"
+            UNBOUND_NEG_CACHE="8m"
+            UNBOUND_INFRA_HOSTS=20000
+            ;;
+        medio)
+            UNBOUND_MSG_CACHE_MB=256
+            UNBOUND_OUTGOING_RANGE=4096
+            UNBOUND_QUERIES_PER_THREAD=2048
+            UNBOUND_OUTGOING_NUM_TCP=512
+            UNBOUND_INCOMING_NUM_TCP=1024
+            UNBOUND_SO_RCVBUF="2m"
+            UNBOUND_SO_SNDBUF="2m"
+            UNBOUND_KEY_CACHE="64m"
+            UNBOUND_NEG_CACHE="32m"
+            UNBOUND_INFRA_HOSTS=50000
+            ;;
+        robusto)
+            UNBOUND_MSG_CACHE_MB=512
+            UNBOUND_OUTGOING_RANGE=8192
+            UNBOUND_QUERIES_PER_THREAD=4096
+            UNBOUND_OUTGOING_NUM_TCP=1024
+            UNBOUND_INCOMING_NUM_TCP=2048
+            UNBOUND_SO_RCVBUF="4m"
+            UNBOUND_SO_SNDBUF="4m"
+            UNBOUND_KEY_CACHE="128m"
+            UNBOUND_NEG_CACHE="64m"
+            UNBOUND_INFRA_HOSTS=100000
+            ;;
+        alto-desempenho)
+            UNBOUND_MSG_CACHE_MB=1024
+            UNBOUND_OUTGOING_RANGE=16384
+            UNBOUND_QUERIES_PER_THREAD=8192
+            UNBOUND_OUTGOING_NUM_TCP=2048
+            UNBOUND_INCOMING_NUM_TCP=4096
+            UNBOUND_SO_RCVBUF="8m"
+            UNBOUND_SO_SNDBUF="8m"
+            UNBOUND_KEY_CACHE="256m"
+            UNBOUND_NEG_CACHE="128m"
+            UNBOUND_INFRA_HOSTS=200000
+            ;;
+        *)
+            die "Perfil UNBOUND_PROFILE inválido: '${UNBOUND_PROFILE}' (use compacto, medio, robusto ou alto-desempenho)"
+            ;;
+    esac
+
+    # Teto de segurança: msg + rrset(2x) + caches auxiliares não passam de ~25% da RAM.
+    max_msg_mb=$(( TOTAL_MEM_MB * 25 / 100 / 3 ))
+    (( max_msg_mb < 32 )) && max_msg_mb=32
+    (( UNBOUND_MSG_CACHE_MB > max_msg_mb )) && UNBOUND_MSG_CACHE_MB=$max_msg_mb
+
+    UNBOUND_MSG_CACHE="${UNBOUND_MSG_CACHE:-${UNBOUND_MSG_CACHE_MB}m}"
+    if [[ -z "${UNBOUND_RRSET_CACHE:-}" ]]; then
+        msg_mb="$(cache_to_mb "$UNBOUND_MSG_CACHE" || echo "$UNBOUND_MSG_CACHE_MB")"
+        UNBOUND_RRSET_CACHE="$(( msg_mb * 2 ))m"
+    fi
+
+    # limite de descritores por thread: portas UDP + buffers TCP + folga
+    total_per_thread=$(( UNBOUND_OUTGOING_RANGE + UNBOUND_OUTGOING_NUM_TCP + UNBOUND_INCOMING_NUM_TCP + 256 ))
+    nofile=$(( UNBOUND_THREADS * total_per_thread + 4096 ))
+    UNBOUND_NOFILE="${UNBOUND_NOFILE:-16384}"
+    while (( UNBOUND_NOFILE < nofile && UNBOUND_NOFILE < 1048576 )); do
+        UNBOUND_NOFILE=$(( UNBOUND_NOFILE * 2 ))
+    done
+
+    CONNTRACK_MAX="${CONNTRACK_MAX:-$(( TOTAL_MEM_MB * 1024 / 2 ))}"
+    if (( CONNTRACK_MAX < 1048576 )); then CONNTRACK_MAX=1048576; fi
+    if (( CONNTRACK_MAX > 10485760 )); then CONNTRACK_MAX=10485760; fi
+    CONNTRACK_BUCKETS="${CONNTRACK_BUCKETS:-$(( CONNTRACK_MAX / 8 ))}"
+
+    log "Perfil=${UNBOUND_PROFILE} threads=${UNBOUND_THREADS} slabs=${UNBOUND_SLABS} LimitNOFILE=${UNBOUND_NOFILE}"
+    log "Caches: msg=${UNBOUND_MSG_CACHE} rrset=${UNBOUND_RRSET_CACHE} key=${UNBOUND_KEY_CACHE} neg=${UNBOUND_NEG_CACHE} infra-hosts=${UNBOUND_INFRA_HOSTS}"
+    log "Sockets: outgoing-range=${UNBOUND_OUTGOING_RANGE} num-queries-per-thread=${UNBOUND_QUERIES_PER_THREAD} out-tcp=${UNBOUND_OUTGOING_NUM_TCP} in-tcp=${UNBOUND_INCOMING_NUM_TCP} rbuf/sbuf=${UNBOUND_SO_RCVBUF}/${UNBOUND_SO_SNDBUF}"
+    log "Conntrack=${CONNTRACK_MAX}/${CONNTRACK_BUCKETS}"
 }
 
 # -------------------------
@@ -502,14 +641,18 @@ iface lo inet6 static
     address ${DNS_LO_IPV6_1}/128
     address ${DNS_LO_IPV6_2}/128
 EOF
-        run_step_soft "Ativando loopbacks IPv6..." \
-            bash -c "ip -6 addr replace ${DNS_LO_IPV6_1}/128 dev lo; ip -6 addr replace ${DNS_LO_IPV6_2}/128 dev lo" || true
+        run_step_soft "Ativando loopback IPv6 ${DNS_LO_IPV6_1}..." \
+            ip -6 addr replace "${DNS_LO_IPV6_1}/128" dev lo || true
+        run_step_soft "Ativando loopback IPv6 ${DNS_LO_IPV6_2}..." \
+            ip -6 addr replace "${DNS_LO_IPV6_2}/128" dev lo || true
     fi
 
     run_step_soft "Subindo lo:0..." ifup lo:0 || true
     run_step_soft "Subindo lo:1..." ifup lo:1 || true
-    run_step_soft "Ativando loopbacks IPv4..." \
-        bash -c "ip addr replace ${DNS_LO_IPV4_1}/32 dev lo; ip addr replace ${DNS_LO_IPV4_2}/32 dev lo" || true
+    run_step_soft "Ativando loopback IPv4 ${DNS_LO_IPV4_1}..." \
+        ip addr replace "${DNS_LO_IPV4_1}/32" dev lo || true
+    run_step_soft "Ativando loopback IPv4 ${DNS_LO_IPV4_2}..." \
+        ip addr replace "${DNS_LO_IPV4_2}/32" dev lo || true
 
     for ip in "$DNS_LO_IPV4_1" "$DNS_LO_IPV4_2"; do
         if ip addr show lo | grep -q "$ip"; then
@@ -554,12 +697,114 @@ SYSCTL
         > /etc/modprobe.d/setup-conntrack.conf
 
     run_step_soft "Carregando nf_conntrack..." modprobe nf_conntrack || true
-    run_step_soft "Aplicando sysctl..." bash -c 'sysctl --system > /dev/null 2>&1' || true
+    run_step_soft "Aplicando sysctl..." sysctl --system || true
+}
+
+# Ajusta limites do systemd para o número de FDs calculado pelo perfil
+configure_systemd_tuning() {
+    local dropin="/etc/systemd/system/unbound.service.d/10-setup-tuning.conf"
+    mkdir -p "$(dirname "$dropin")"
+    backup_file "$dropin"
+    cat > "$dropin" << EOF
+# Gerado por ${SCRIPT_NAME} v${VERSION} — perfil ${UNBOUND_PROFILE}
+[Service]
+LimitNOFILE=${UNBOUND_NOFILE}
+LimitMEMLOCK=infinity
+EOF
+    run_step_soft "Recarregando systemd..." systemctl daemon-reload || true
+    log "systemd drop-in: ${dropin} (LimitNOFILE=${UNBOUND_NOFILE}, LimitMEMLOCK=infinity)"
+}
+
+# Desabilita THP em AMD64 (recomendação wiki BPF / issue NLnet Labs #724)
+configure_thp() {
+    local thp="/sys/kernel/mm/transparent_hugepage/enabled"
+    local unit="/etc/systemd/system/disable-thp.service"
+    [[ "$(uname -m)" == "x86_64" && -e "$thp" ]] || return 0
+
+    backup_file "$unit"
+    cat > "$unit" << 'EOF'
+[Unit]
+Description=Desabilita Transparent Huge Pages (THP) para Unbound
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "echo never > /sys/kernel/mm/transparent_hugepage/enabled"
+ExecStart=/bin/sh -c "echo never > /sys/kernel/mm/transparent_hugepage/defrag"
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    run_step_soft "Recarregando systemd (THP)..." systemctl daemon-reload || true
+    run_step_soft "Desabilitando THP..." systemctl enable --now disable-thp || true
+    log "THP desabilitado via disable-thp.service"
 }
 
 # -------------------------
 # Etapa 5 - Unbound
 # -------------------------
+# Monta os blocos de access-control do ASN (com comentário identificador)
+# e das redes extras (UNBOUND_ACCESS), sem duplicatas e com colunas alinhadas.
+gerar_blocos_acl() {
+    local -a asn_cidrs=() extra_cidrs=()
+    local p linha cidr_width=19 asn_acl="" extra_acl=""
+    local asn_org_limpa="" asn_label=""
+    declare -A vistos=()
+
+    BLOCO_ACL_ASN=""
+    BLOCO_ACL_EXTRA=""
+
+    for p in $UNBOUND_ASN_PREFIXES; do
+        if validar_cidr "$p"; then
+            asn_cidrs+=("$p")
+            vistos["$p"]=1
+        fi
+    done
+    for p in $(normalizar_lista "${UNBOUND_ACCESS:-}"); do
+        if validar_cidr "$p"; then
+            if [[ -n "${vistos[$p]:-}" ]]; then
+                log "CIDR duplicado ignorado no access-control: ${p}"
+            else
+                extra_cidrs+=("$p")
+                vistos["$p"]=1
+            fi
+        else
+            log "Aviso: CIDR ignorado no access-control: ${p}"
+        fi
+    done
+
+    for p in "${asn_cidrs[@]}" "${extra_cidrs[@]}"; do
+        (( ${#p} > cidr_width )) && cidr_width=${#p}
+    done
+
+    if [[ -n "${ASN:-}" ]]; then
+        asn_org_limpa="$(sanitizar_rotulo "${ASN_ORG:-}")"
+        asn_label="[AS${ASN}]${asn_org_limpa:+ ${asn_org_limpa}}"
+        for p in "${asn_cidrs[@]}"; do
+            printf -v linha '    access-control: %-*s allow  # %s\n' "$cidr_width" "$p" "$asn_label"
+            asn_acl+="$linha"
+        done
+    fi
+    for p in "${extra_cidrs[@]}"; do
+        printf -v linha '    access-control: %-*s allow  # UNBOUND_ACCESS\n' "$cidr_width" "$p"
+        extra_acl+="$linha"
+    done
+
+    if [[ -n "$asn_acl" ]]; then
+        BLOCO_ACL_ASN="
+    # >>> Blocos de AS${ASN}${asn_org_limpa:+ (${asn_org_limpa})} — RDAP registro.br
+${asn_acl}    # <<< Fim AS${ASN}
+"
+    fi
+    if [[ -n "$extra_acl" ]]; then
+        BLOCO_ACL_EXTRA="
+    # >>> Redes extras (UNBOUND_ACCESS)
+${extra_acl}    # <<< Fim redes extras
+"
+    fi
+}
+
 write_unbound_fragment() {
     local nome="$1"
     local destino="${UNBOUND_CONF_DIR}/${nome}"
@@ -571,7 +816,6 @@ write_unbound_fragment() {
 configure_unbound() {
     local iface_ipv6="" outgoing_ipv6="" acl_ipv6="" do_ip6="no"
     local legado="${UNBOUND_CONF_DIR}/setup.conf"
-    local extra_acl=""
 
     mkdir -p "$UNBOUND_CONF_DIR" /var/log/unbound /var/lib/unbound
     touch /var/log/unbound/unbound.log "$BLOCKLIST_FILE"
@@ -657,23 +901,11 @@ server:
     deny-any: yes
 EOF
 
-    # Blocos anunciados pelo ASN do provedor + redes extras configuradas
-    local -a extras=()
-    local p extra_lines=""
-    read -r -a extras <<< "$(normalizar_lista "${UNBOUND_ASN_PREFIXES} ${UNBOUND_ACCESS:-}")"
-    for p in "${extras[@]}"; do
-        if validar_cidr "$p"; then
-            extra_lines+="${p}"$'\n'
-        else
-            log "Aviso: CIDR ignorado no access-control: ${p}"
-        fi
-    done
-    extra_acl="$(printf '%s' "$extra_lines" \
-        | awk 'NF && !seen[$1]++ { printf "    access-control: %s allow\n", $1 }')"
+    gerar_blocos_acl
 
     write_unbound_fragment "20-acl.conf" << EOF
 # Gerenciado por ${SCRIPT_NAME} — não edite manualmente
-# 20-acl.conf — controle de acesso às consultas (inclui blocos do ASN)
+# 20-acl.conf — controle de acesso às consultas (blocos do ASN comentados)
 server:
     access-control: 127.0.0.1/32        allow
     access-control: ${DNS_LO_IPV4_1}/32 allow
@@ -683,30 +915,33 @@ server:
     access-control: 192.168.0.0/16      allow
     access-control: 172.16.0.0/12       allow
     access-control: 10.0.0.0/8          allow
-${extra_acl}
-    access-control: 0.0.0.0/0           refuse${acl_ipv6}
+${BLOCO_ACL_ASN}${BLOCO_ACL_EXTRA}    access-control: 0.0.0.0/0           refuse${acl_ipv6}
 EOF
 
     write_unbound_fragment "30-performance.conf" << EOF
 # Gerenciado por ${SCRIPT_NAME} — não edite manualmente
-# 30-performance.conf — threads, sockets, buffers e caches
+# 30-performance.conf — perfil ${UNBOUND_PROFILE} (${CPU_CORES} CPUs / ${TOTAL_MEM_MB}MB RAM)
 server:
     num-threads: ${UNBOUND_THREADS}
+    so-reuseport: yes
 
-    outgoing-range: 8192
-    outgoing-num-tcp: 1024
-    incoming-num-tcp: 2048
-    so-rcvbuf: 4m
-    so-sndbuf: 4m
+    outgoing-range: ${UNBOUND_OUTGOING_RANGE}
+    num-queries-per-thread: ${UNBOUND_QUERIES_PER_THREAD}
+    outgoing-num-tcp: ${UNBOUND_OUTGOING_NUM_TCP}
+    incoming-num-tcp: ${UNBOUND_INCOMING_NUM_TCP}
+    so-rcvbuf: ${UNBOUND_SO_RCVBUF}
+    so-sndbuf: ${UNBOUND_SO_SNDBUF}
 
     edns-buffer-size: 1232
     msg-cache-size: ${UNBOUND_MSG_CACHE}
     msg-cache-slabs: ${UNBOUND_SLABS}
-    num-queries-per-thread: 4096
     rrset-cache-size: ${UNBOUND_RRSET_CACHE}
     rrset-cache-slabs: ${UNBOUND_SLABS}
     infra-cache-slabs: ${UNBOUND_SLABS}
     key-cache-slabs: ${UNBOUND_SLABS}
+    key-cache-size: ${UNBOUND_KEY_CACHE}
+    neg-cache-size: ${UNBOUND_NEG_CACHE}
+    infra-cache-numhosts: ${UNBOUND_INFRA_HOSTS}
 EOF
 
     write_unbound_fragment "40-logging.conf" << EOF
@@ -739,24 +974,46 @@ server:
 ${root_hints}
 EOF
 
+    # Garante a trust anchor da raiz mesmo se o fragmento padrão do Debian
+    # (root-auto-trust-anchor-file.conf) não estiver presente.
+    local trust_anchor_line=""
+    if ! grep -Eq '^[[:space:]]*auto-trust-anchor-file:' "${UNBOUND_CONF_DIR}"/*.conf 2>/dev/null; then
+        trust_anchor_line='    auto-trust-anchor-file: "/var/lib/unbound/root.key"'
+        if [[ ! -s /var/lib/unbound/root.key ]] && command -v unbound-anchor >/dev/null 2>&1; then
+            run_step_soft "Criando trust anchor DNSSEC..." \
+                unbound-anchor -a /var/lib/unbound/root.key || true
+        fi
+    fi
+
     write_unbound_fragment "60-dnssec.conf" << EOF
 # Gerenciado por ${SCRIPT_NAME} — não edite manualmente
-# 60-dnssec.conf — validação DNSSEC
+# 60-dnssec.conf — validação DNSSEC (habilitada) e rigor de segurança
 server:
     module-config: "respip validator iterator"
     val-clean-additional: yes
     val-log-level: 1
+    harden-algo-downgrade: yes
+    harden-glue: yes
+    harden-dnssec-stripped: yes
+    harden-below-nxdomain: yes
+    aggressive-nsec: yes
+${trust_anchor_line}
 EOF
 
     write_unbound_fragment "70-resolver.conf" << EOF
 # Gerenciado por ${SCRIPT_NAME} — não edite manualmente
-# 70-resolver.conf — comportamento do resolvedor
+# 70-resolver.conf — comportamento do resolvedor e cache
 server:
     hide-identity: yes
     hide-version: yes
     unwanted-reply-threshold: 10000000
     prefetch: yes
     prefetch-key: yes
+    serve-expired: yes
+    serve-expired-ttl: 86400
+    cache-min-ttl: 60
+    cache-max-ttl: 86400
+    qname-minimisation: yes
     rrset-roundrobin: yes
     minimal-responses: yes
 EOF
@@ -768,6 +1025,57 @@ server:
     include: ${BLOCKLIST_FILE}
 EOF
 
+    # Encaminhamento condicional: DESATIVADO por padrão.
+    # Nunca encaminhe "." (todo o tráfego) para DNS de terceiros em um ISP;
+    # ative apenas domínios específicos que a recursão local não resolve.
+    local forward_addrs="${UNBOUND_FORWARD_ADDRS:-1.1.1.1 8.8.8.8}"
+    local forward_lines="" addr dom
+    for dom in $(normalizar_lista "${UNBOUND_FORWARD_DOMAINS:-}"); do
+        if [[ ! "$dom" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            log "Domínio ignorado no forward-zone: ${dom}"
+            continue
+        fi
+        dom="${dom%.}."
+        forward_lines+="    forward-zone:"$'\n'
+        forward_lines+="        name: \"${dom}\""$'\n'
+        for addr in $forward_addrs; do
+            if [[ "$addr" =~ ^[0-9A-Fa-f:.]+(@[0-9]+)?$ ]]; then
+                forward_lines+="        forward-addr: ${addr}"$'\n'
+            else
+                log "Endereço de forward ignorado: ${addr}"
+            fi
+        done
+        forward_lines+="        forward-first: yes"$'\n'$'\n'
+    done
+
+    write_unbound_fragment "85-forward.conf" << EOF
+# Gerenciado por ${SCRIPT_NAME} — não edite manualmente
+# 85-forward.conf — encaminhamento condicional (DESATIVADO por padrão)
+#
+# Política de DNS Recursivo de ISP (wiki BPF / GTER51): nunca use DNS de
+# terceiros para toda a recursão. As consultas seguem pela raiz (Hyperlocal).
+#
+# Para encaminhar somente domínios que a resolução local não atende, defina
+# UNBOUND_FORWARD_DOMAINS (ex.: "intranet.exemplo.local") antes de rodar.
+# Resolvedores do forward: ${forward_addrs} (UNBOUND_FORWARD_ADDRS).
+#
+# Encaminhamento TOTAL (NÃO RECOMENDADO) — mantido desativado/comentado:
+# forward-zone:
+#     name: "."
+#     forward-addr: 1.1.1.1
+#     forward-addr: 8.8.8.8
+#     forward-first: yes
+
+${forward_lines}
+EOF
+
+    if [[ -n "$forward_lines" ]]; then
+        log "Forward condicional ativo para: $(normalizar_lista "${UNBOUND_FORWARD_DOMAINS}") -> ${forward_addrs}"
+        avisar_terminal "Forward condicional ativo: $(normalizar_lista "${UNBOUND_FORWARD_DOMAINS}") -> ${forward_addrs}"
+    else
+        log "Forward para 1.1.1.1/8.8.8.8 desativado (recursão local + DNSSEC)"
+    fi
+
     write_unbound_fragment "90-auth-zone-root.conf" << EOF
 # Gerenciado por ${SCRIPT_NAME} — não edite manualmente
 # 90-auth-zone-root.conf — zona autoritativa da raiz (AXFR/IXFR)
@@ -775,6 +1083,7 @@ auth-zone:
     name: "."
     master: "b.root-servers.net"
     master: "c.root-servers.net"
+    master: "d.root-servers.net"
     master: "f.root-servers.net"
     master: "g.root-servers.net"
     master: "k.root-servers.net"
@@ -784,6 +1093,19 @@ auth-zone:
     for-downstream: no
     for-upstream: yes
     zonefile: "/var/lib/unbound/root.zone"
+EOF
+
+    write_unbound_fragment "95-auth-zone-arpa.conf" << EOF
+# Gerenciado por ${SCRIPT_NAME} — não edite manualmente
+# 95-auth-zone-arpa.conf — zona autoritativa de arpa. (AXFR/IXFR)
+auth-zone:
+    name: "arpa."
+    master: "lax.xfr.dns.icann.org"
+    master: "iad.xfr.dns.icann.org"
+    fallback-enabled: yes
+    for-downstream: no
+    for-upstream: yes
+    zonefile: "/var/lib/unbound/arpa.zone"
 EOF
 
     log "Fragmentos do Unbound gravados em ${UNBOUND_CONF_DIR}"
@@ -1018,9 +1340,11 @@ main() {
     step "Coletando ASN e blocos IPv4/IPv6 do provedor"
     collect_asn
 
-    step "Configurando loopbacks e parâmetros de kernel"
+    step "Configurando loopbacks, kernel e limites do sistema"
     configure_loopbacks
     configure_kernel
+    configure_systemd_tuning
+    configure_thp
 
     step "Gerando fragmentos do Unbound"
     configure_unbound
