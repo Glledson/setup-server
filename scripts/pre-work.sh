@@ -5,15 +5,17 @@ set -euo pipefail
 # Setup_Server - Preparação inicial do servidor (PREPARAR)
 # Chamado por: setup_install.sh -> scripts/pre-work.sh
 #
-# Etapas:
+# Etapas (com progresso [n/10 | %]):
 #   1. Backup e reorganização dos repositórios Debian 13 (trixie)
-#   2. Atualização dos índices e de todos os pacotes instalados
-#   3. Instalação dos pacotes essenciais
-#   4. Configuração global do bash-completion
-#   5. Configuração do /root/.bashrc (aliases, grc, fzf e PS1)
-#   6. Banners pré-login (/etc/issue.net) e pós-login (/etc/profile.d)
-#   7. Configuração SSH (/etc/ssh/sshd_config) e restart validado
-#   8. Adição de chave SSH pública para root (via gum)
+#   2. Atualização dos índices de pacotes
+#   3. Atualização de todos os pacotes instalados
+#   4. Instalação dos pacotes essenciais
+#   5. Configuração global do bash-completion
+#   6. Configuração do /root/.bashrc (aliases, grc, fzf e PS1)
+#   7. Banner pré-login (/etc/issue.net)
+#   8. Banner pós-login (/etc/profile.d/setup-banner.sh)
+#   9. Porta + configuração SSH (/etc/ssh/sshd_config) e restart validado
+#  10. Chave SSH pública para root (via gum input no /dev/tty)
 #
 # Variáveis opcionais:
 #   SSH_PORT      - porta do SSH (se não definida, é solicitada via gum; padrão 22)
@@ -402,6 +404,58 @@ set_sshd_option() {
     fi
 }
 
+# Solicita uma linha de entrada garantindo o uso do TTY, com fallback
+# para read caso o gum input falhe (em vez de aceitar vazio silenciosamente).
+ask_input() {
+    local header="$1" placeholder="$2" default_value="${3:-}" width="${4:-80}"
+    local args=() err_file="" out=""
+
+    [[ -n "$default_value" ]] && args+=(--value "$default_value")
+
+    if command -v gum >/dev/null 2>&1 && [[ -r /dev/tty ]]; then
+        err_file="$(mktemp)"
+        if out="$(gum input \
+            --header "$header" \
+            --header.foreground="39" \
+            --placeholder "$placeholder" \
+            --prompt "> " \
+            --width "$width" \
+            "${args[@]}" < /dev/tty 2>"$err_file")"; then
+            rm -f "$err_file"
+            printf '%s' "$out"
+            return 0
+        fi
+        local msg
+        msg="$(tr '\n' ' ' < "$err_file")"
+        rm -f "$err_file"
+        printf '[ERRO] gum input falhou: %s\n' "$msg" >>"$LOG_FILE"
+        if command -v gum >/dev/null 2>&1; then
+            gum style --foreground 196 "  ✗ Prompt gum falhou (${msg}); usando entrada simples." 2>/dev/null || true
+        fi
+    fi
+
+    if [[ -r /dev/tty ]]; then
+        if [[ -n "$default_value" ]]; then
+            read -rp "  ${header} [${default_value}]: " out < /dev/tty || return 1
+            [[ -z "$out" ]] && out="$default_value"
+        else
+            read -rp "  ${header} (Enter para pular): " out < /dev/tty || return 1
+        fi
+        printf '%s' "$out"
+        return 0
+    fi
+
+    return 1
+}
+
+avisar_terminal() {
+    if command -v gum >/dev/null 2>&1; then
+        gum style --foreground 245 "  → $*"
+    else
+        echo -e "  ${CYAN}→${NC} $*"
+    fi
+}
+
 validar_chave_publica() {
     [[ "$1" =~ ^(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)[[:space:]]+[A-Za-z0-9+/=]+ ]]
 }
@@ -415,20 +469,13 @@ solicitar_porta_ssh() {
         fi
         SSH_PORT="$((10#$SSH_PORT))"
         log "Porta SSH definida por variável de ambiente: ${SSH_PORT}"
+        avisar_terminal "Porta SSH veio da variável SSH_PORT=${SSH_PORT} (use SSH_PORT= para ser perguntada)"
         return 0
     fi
 
     while true; do
-        if command -v gum >/dev/null 2>&1; then
-            entrada="$(gum input \
-                --header "Porta do SSH" \
-                --header.foreground="39" \
-                --placeholder "Ex.: 22 ou 2222" \
-                --value "22" \
-                --prompt "> " \
-                --width 40 2>>"$LOG_FILE")" || true
-        else
-            read -rp "  Porta do SSH [22]: " entrada || true
+        if ! entrada="$(ask_input "Porta do SSH" "Ex.: 22 ou 2222" "22" 40)"; then
+            die "Sem terminal interativo para perguntar a porta SSH. Defina SSH_PORT=2222 e execute novamente."
         fi
 
         entrada="${entrada//[[:space:]]/}"
@@ -484,17 +531,13 @@ adicionar_chave_ssh_root() {
         if ! validar_chave_publica "$key"; then
             die "SSH_PUB_KEY não parece ser uma chave pública OpenSSH válida."
         fi
+    elif [[ -n "${SSH_PUB_KEY+x}" ]]; then
+        # Variável definida vazia: pula sem perguntar (modo não interativo)
+        log "SSH_PUB_KEY definida vazia: adição de chave pulada sem prompt"
     else
         while true; do
-            if command -v gum >/dev/null 2>&1; then
-                key="$(gum input \
-                    --header "Chave pública RSA (ou OpenSSH) para root" \
-                    --header.foreground="39" \
-                    --placeholder "ssh-rsa AAAA... usuario@pc" \
-                    --prompt "> " \
-                    --width 80 2>>"$LOG_FILE")" || true
-            else
-                read -rp "  Cole a chave pública RSA para root (Enter para pular): " key || true
+            if ! key="$(ask_input "Chave pública RSA (ou OpenSSH) para root" "ssh-rsa AAAA... usuario@pc" "" 80)"; then
+                die "Sem terminal interativo para perguntar a chave SSH. Defina SSH_PUB_KEY e execute novamente."
             fi
 
             [[ -z "$key" ]] && break
@@ -604,9 +647,9 @@ main() {
     step "Configurando banner pós-login (/etc/profile.d/setup-banner.sh)"
     configurar_banner_pos_login
 
-    # 9 - SSH (pergunta a porta antes de aplicar)
+    # 9 - SSH (pergunta a porta no TTY antes de aplicar)
+    step "Configurando e validando SSH"
     solicitar_porta_ssh
-    step "Configurando e validando SSH (porta ${SSH_PORT})"
     configurar_ssh
 
     # 10 - Chave pública do root (pergunta a chave RSA)
