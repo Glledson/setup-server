@@ -55,6 +55,7 @@ PACKAGES=(
     gnupg
     dnstop
     bind9-dnsutils
+    openssh-server
 )
 
 RED='\033[0;31m'
@@ -196,6 +197,10 @@ step_apt_upgrade() {
 
 step_apt_install() {
     DEBIAN_FRONTEND=noninteractive apt-get -y install "${PACKAGES[@]}"
+}
+
+step_install_openssh() {
+    DEBIAN_FRONTEND=noninteractive apt-get -y install openssh-server
 }
 
 # -------------------------
@@ -341,10 +346,15 @@ EOF
 set_sshd_option() {
     local key="$1" value="$2"
     local tmp="${SSH_CONFIG}.setup-tmp"
+    local err=""
+
+    if [[ ! -f "$SSH_CONFIG" ]]; then
+        die "Arquivo não encontrado: ${SSH_CONFIG} (verifique se o openssh-server está instalado)"
+    fi
 
     # Mantém uma única linha ativa para a opção, comentando duplicatas
     # e preservando os comentários originais do Debian.
-    if ! awk -v k="$key" -v v="$value" '
+    if ! err="$(awk -v k="$key" -v v="$value" '
         BEGIN { done = 0 }
         $0 ~ "^[[:space:]]*" k "[[:space:]]" {
             if (!done) {
@@ -357,16 +367,26 @@ set_sshd_option() {
         }
         { print }
         END { if (!done) print k " " v }
-    ' "$SSH_CONFIG" >"$tmp" 2>>"$LOG_FILE"; then
-        die "Falha ao processar ${SSH_CONFIG} (opção ${key})"
+    ' "$SSH_CONFIG" >"$tmp" 2>&1)"; then
+        printf '%s\n' "$err" >>"$LOG_FILE"
+        rm -f "$tmp" 2>/dev/null || true
+        die "Falha ao processar ${SSH_CONFIG} (opção ${key}): ${err}"
     fi
 
-    chmod --reference="$SSH_CONFIG" "$tmp" >>"$LOG_FILE" 2>&1
-    mv "$tmp" "$SSH_CONFIG" >>"$LOG_FILE" 2>&1
+    if ! chmod --reference="$SSH_CONFIG" "$tmp" >>"$LOG_FILE" 2>&1 ||
+       ! mv "$tmp" "$SSH_CONFIG" >>"$LOG_FILE" 2>&1; then
+        rm -f "$tmp" 2>/dev/null || true
+        die "Falha ao gravar ${SSH_CONFIG} (opção ${key}). Detalhes em ${LOG_FILE}"
+    fi
 }
 
 configurar_ssh() {
     log "Configurando SSH (${SSH_CONFIG})"
+
+    if [[ ! -f "$SSH_CONFIG" ]]; then
+        log "openssh-server ausente; instalando..."
+        run_step "Instalando openssh-server..." step_install_openssh
+    fi
 
     set_sshd_option "DebianBanner" "no"
     set_sshd_option "PermitRootLogin" "prohibit-password"
