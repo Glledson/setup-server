@@ -25,6 +25,8 @@ set -euo pipefail
 # Variáveis opcionais (pulamos perguntas / sobrescrevem o autotuning):
 #   UNBOUND_ASN            - ASN do provedor (ex.: AS262123; 0/none = sem BGP)
 #   UNBOUND_ACCESS         - CIDRs extras autorizados no access-control
+#   UNBOUND_ALLOW_PRIVATE  - 1 (padrão) libera RFC 1918 / RFC 6598 comentadas;
+#                            0 omite essas redes do access-control
 #   UNBOUND_CONF_DIR       - diretório de fragmentos do Unbound
 #   UNBOUND_PROFILE        - força perfil: compacto|medio|robusto|alto-desempenho
 #   UNBOUND_THREADS, UNBOUND_SLABS, UNBOUND_MSG_CACHE, UNBOUND_RRSET_CACHE,
@@ -639,14 +641,19 @@ EOF
 # -------------------------
 # Etapa 5 - Unbound
 # -------------------------
-# Monta os blocos de access-control do ASN (com comentário identificador)
-# e das redes extras (UNBOUND_ACCESS), sem duplicatas e com colunas alinhadas.
+# Monta os blocos de access-control: loopbacks/rede primária, redes privadas
+# (RFC 1918 / RFC 6598, liberadas por padrão e identificadas por RFC), blocos
+# do ASN (com comentário do titular) e redes extras (UNBOUND_ACCESS), sem
+# duplicatas e com colunas alinhadas.
 gerar_blocos_acl() {
-    local -a asn_cidrs=() extra_cidrs=()
-    local p linha cidr_width=19 asn_acl="" extra_acl=""
+    local -a asn_cidrs=() extra_cidrs=() priv_cidrs=()
+    local p linha rfc desc cidr_width=19
+    local asn_acl="" extra_acl="" private_acl="" base_acl=""
     local asn_org_limpa="" asn_label=""
     declare -A vistos=()
 
+    BLOCO_ACL_BASE=""
+    BLOCO_ACL_PRIVATE=""
     BLOCO_ACL_ASN=""
     BLOCO_ACL_EXTRA=""
 
@@ -669,9 +676,56 @@ gerar_blocos_acl() {
         fi
     done
 
-    for p in "${asn_cidrs[@]}" "${extra_cidrs[@]}"; do
+    # UNBOUND_ALLOW_PRIVATE=0 omite as redes privadas/CGNAT do access-control
+    if [[ "${UNBOUND_ALLOW_PRIVATE:-1}" != "0" ]]; then
+        priv_cidrs=(
+            "100.64.0.0/10"
+            "10.0.0.0/8"
+            "172.16.0.0/12"
+            "192.168.0.0/16"
+        )
+    fi
+
+    for p in \
+        "127.0.0.1/32" "${DNS_LO_IPV4_1}/32" "${DNS_LO_IPV4_2}/32" \
+        "${ipv4_address}/${IPV4_PREFIX}" \
+        "${priv_cidrs[@]}" "${asn_cidrs[@]}" "${extra_cidrs[@]}"; do
         (( ${#p} > cidr_width )) && cidr_width=${#p}
     done
+
+    printf -v linha '    access-control: %-*s allow  # %s\n' \
+        "$cidr_width" "127.0.0.1/32" "Loopback IPv4"
+    base_acl+="$linha"
+    printf -v linha '    access-control: %-*s allow  # %s\n' \
+        "$cidr_width" "${DNS_LO_IPV4_1}/32" "Loopback DNS 1"
+    base_acl+="$linha"
+    printf -v linha '    access-control: %-*s allow  # %s\n' \
+        "$cidr_width" "${DNS_LO_IPV4_2}/32" "Loopback DNS 2"
+    base_acl+="$linha"
+    printf -v linha '    access-control: %-*s allow  # %s\n' \
+        "$cidr_width" "${ipv4_address}/${IPV4_PREFIX}" "Rede primária (${PRIMARY_IF})"
+    base_acl+="$linha"
+    BLOCO_ACL_BASE="    # >>> Loopbacks e rede primária
+${base_acl}    # <<< Fim loopbacks e rede primária
+"
+
+    for p in "${priv_cidrs[@]}"; do
+        case "$p" in
+            100.64.0.0/10)  rfc="RFC6598"; desc="CGNAT (shared address space)" ;;
+            10.0.0.0/8)     rfc="RFC1918"; desc="Rede privada 10/8" ;;
+            172.16.0.0/12)  rfc="RFC1918"; desc="Rede privada 172.16/12" ;;
+            192.168.0.0/16) rfc="RFC1918"; desc="Rede privada 192.168/16" ;;
+        esac
+        printf -v linha '    access-control: %-*s allow  # [%s] %s\n' \
+            "$cidr_width" "$p" "$rfc" "$desc"
+        private_acl+="$linha"
+    done
+    if [[ -n "$private_acl" ]]; then
+        BLOCO_ACL_PRIVATE="
+    # >>> Redes privadas (RFC 1918 / RFC 6598)
+${private_acl}    # <<< Fim redes privadas
+"
+    fi
 
     if [[ -n "${ASN:-}" ]]; then
         asn_org_limpa="$(sanitizar_rotulo "${ASN_ORG:-}")"
@@ -709,7 +763,7 @@ write_unbound_fragment() {
 }
 
 configure_unbound() {
-    local iface_ipv6="" outgoing_ipv6="" acl_ipv6="" do_ip6="no"
+    local iface_ipv6="" outgoing_ipv6="" acl_ipv6="" ipv6_priv="" do_ip6="no"
     local legado="${UNBOUND_CONF_DIR}/setup.conf"
 
     mkdir -p "$UNBOUND_CONF_DIR" /var/log/unbound /var/lib/unbound
@@ -770,12 +824,16 @@ LOGROTATE
     interface: ${DNS_LO_IPV6_2}"
         outgoing_ipv6="
     outgoing-interface: ${ipv6_address}"
+        if [[ "${UNBOUND_ALLOW_PRIVATE:-1}" != "0" ]]; then
+            ipv6_priv="    access-control: fc00::/7     allow  # [RFC4193] ULA (redes privadas IPv6)
+"
+        fi
         acl_ipv6="
-    access-control: ::1/128 allow
-    access-control: ${DNS_LO_IPV6_1}/128 allow
-    access-control: ${DNS_LO_IPV6_2}/128 allow
-    access-control: ${IPV6_PREFIX} allow
-    access-control: ::/0 refuse"
+    access-control: ::1/128                 allow  # Loopback IPv6
+    access-control: ${DNS_LO_IPV6_1}/128 allow  # Loopback DNS 1 (IPv6)
+    access-control: ${DNS_LO_IPV6_2}/128 allow  # Loopback DNS 2 (IPv6)
+${ipv6_priv}    access-control: ${IPV6_PREFIX} allow  # Rede primária IPv6 (${PRIMARY_IF})
+    access-control: ::/0                    refuse"
     fi
 
     write_unbound_fragment "10-network.conf" << EOF
@@ -800,17 +858,9 @@ EOF
 
     write_unbound_fragment "20-acl.conf" << EOF
 # Gerenciado por ${SCRIPT_NAME} — não edite manualmente
-# 20-acl.conf — controle de acesso às consultas (blocos do ASN comentados)
+# 20-acl.conf — controle de acesso às consultas (bloqueios e liberações comentados)
 server:
-    access-control: 127.0.0.1/32        allow
-    access-control: ${DNS_LO_IPV4_1}/32 allow
-    access-control: ${DNS_LO_IPV4_2}/32 allow
-    access-control: ${ipv4_address}/${IPV4_PREFIX} allow
-    access-control: 100.64.0.0/10       allow
-    access-control: 192.168.0.0/16      allow
-    access-control: 172.16.0.0/12       allow
-    access-control: 10.0.0.0/8          allow
-${BLOCO_ACL_ASN}${BLOCO_ACL_EXTRA}    access-control: 0.0.0.0/0           refuse${acl_ipv6}
+${BLOCO_ACL_BASE}${BLOCO_ACL_PRIVATE}${BLOCO_ACL_ASN}${BLOCO_ACL_EXTRA}    access-control: 0.0.0.0/0           refuse${acl_ipv6}
 EOF
 
     write_unbound_fragment "30-performance.conf" << EOF

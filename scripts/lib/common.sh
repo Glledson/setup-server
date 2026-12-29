@@ -12,7 +12,7 @@
 # ============================================================
 
 # Fonte única de versão do projeto: atualize aqui a cada mudança relevante.
-PROJECT_VERSION="${PROJECT_VERSION:-0.1.1}"
+PROJECT_VERSION="${PROJECT_VERSION:-0.1.2}"
 export PROJECT_VERSION
 
 LOG_FILE="${LOG_FILE:-/var/log/setup.log}"
