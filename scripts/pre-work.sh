@@ -16,9 +16,9 @@ set -euo pipefail
 #   8. Adição de chave SSH pública para root (via gum)
 #
 # Variáveis opcionais:
-#   SSH_PORT      - porta do SSH (padrão: 22)
+#   SSH_PORT      - porta do SSH (se não definida, é solicitada via gum; padrão 22)
 #   SSH_PUB_KEY   - chave pública a adicionar em /root/.ssh/authorized_keys
-#                   (se não definida, solicita via gum input)
+#                   (se não definida, é solicitada via gum input)
 #
 # Log completo: /var/log/setup.log
 # ============================================================
@@ -30,8 +30,10 @@ LOG_FILE="/var/log/setup.log"
 SOURCES_LIST="/etc/apt/sources.list"
 SCRIPT_NAME="scripts/pre-work.sh"
 ISSUE_NET_SRC="${ROOT_DIR}/config/issue.net"
-SSH_PORT="${SSH_PORT:-22}"
+SSH_PORT="${SSH_PORT:-}"
 SSH_CONFIG="/etc/ssh/sshd_config"
+STEP_TOTAL=10
+STEP_CURRENT=0
 
 PACKAGES=(
     vim
@@ -62,19 +64,31 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 CYAN='\033[0;36m'
 YELLOW='\033[1;33m'
+BOLD='\033[1m'
 NC='\033[0m'
 
 # -------------------------
 # Log
 # -------------------------
+# Detalhes vão somente para o log; o terminal mostra só o progresso.
 log() {
     local ts
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
     printf '[%s] [INFO] %s\n' "$ts" "$*" >>"$LOG_FILE"
+}
+
+step() {
+    STEP_CURRENT=$((STEP_CURRENT + 1))
+    local pct=$(( STEP_CURRENT * 100 / STEP_TOTAL ))
+    local title="$1"
+
+    log "[${STEP_CURRENT}/${STEP_TOTAL} | ${pct}%] ${title}"
     if command -v gum >/dev/null 2>&1; then
-        gum style --foreground 245 "  → $*"
+        printf "  %s  %s\n" \
+            "$(gum style --foreground 39 --bold "[${STEP_CURRENT}/${STEP_TOTAL} | ${pct}%]")" \
+            "$(gum style --foreground 252 "$title")"
     else
-        echo -e "  ${CYAN}→${NC} $*"
+        echo -e "  ${BOLD}${CYAN}[${STEP_CURRENT}/${STEP_TOTAL} | ${pct}%]${NC} ${title}"
     fi
 }
 
@@ -102,14 +116,19 @@ die() {
     exit 1
 }
 
-# Executa um comando enviando toda a saída detalhada para o LOG_FILE,
-# mostrando no terminal apenas o título da etapa e o resultado.
+# Executa um comando enviando toda a saída detalhada para o LOG_FILE;
+# enquanto roda, o gum spin mantém um indicador animado no terminal.
 run_step() {
     local title="$1"
     shift
 
-    log "$title"
-    if "$@" >>"$LOG_FILE" 2>&1; then
+    log "Executando: ${title}"
+    if command -v gum >/dev/null 2>&1; then
+        if gum spin --spinner dot --title "  ${title}" -- \
+            bash -c '"${@:2}" >>"$1" 2>&1' _ "$LOG_FILE" "$@"; then
+            return 0
+        fi
+    elif "$@" >>"$LOG_FILE" 2>&1; then
         return 0
     fi
     die "Falha na etapa: ${title}"
@@ -202,6 +221,9 @@ step_apt_install() {
 step_install_openssh() {
     DEBIAN_FRONTEND=noninteractive apt-get -y install openssh-server
 }
+
+# Exporta as funções para o bash filho usado pelo gum spin
+export -f step_apt_update step_apt_upgrade step_apt_install step_install_openssh
 
 # -------------------------
 # Etapa 4 - bash-completion global
@@ -380,9 +402,53 @@ set_sshd_option() {
     fi
 }
 
-configurar_ssh() {
-    log "Configurando SSH (${SSH_CONFIG})"
+validar_chave_publica() {
+    [[ "$1" =~ ^(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)[[:space:]]+[A-Za-z0-9+/=]+ ]]
+}
 
+solicitar_porta_ssh() {
+    local entrada=""
+
+    if [[ -n "$SSH_PORT" ]]; then
+        if ! [[ "$SSH_PORT" =~ ^[0-9]+$ ]] || (( 10#$SSH_PORT < 1 || 10#$SSH_PORT > 65535 )); then
+            die "SSH_PORT inválida: ${SSH_PORT} (use um número de 1 a 65535)"
+        fi
+        SSH_PORT="$((10#$SSH_PORT))"
+        log "Porta SSH definida por variável de ambiente: ${SSH_PORT}"
+        return 0
+    fi
+
+    while true; do
+        if command -v gum >/dev/null 2>&1; then
+            entrada="$(gum input \
+                --header "Porta do SSH" \
+                --header.foreground="39" \
+                --placeholder "Ex.: 22 ou 2222" \
+                --value "22" \
+                --prompt "> " \
+                --width 40 2>>"$LOG_FILE")" || true
+        else
+            read -rp "  Porta do SSH [22]: " entrada || true
+        fi
+
+        entrada="${entrada//[[:space:]]/}"
+        [[ -z "$entrada" ]] && entrada="22"
+
+        if [[ "$entrada" =~ ^[0-9]+$ ]] && (( 10#$entrada >= 1 && 10#$entrada <= 65535 )); then
+            SSH_PORT="$((10#$entrada))"
+            log "Porta SSH selecionada: ${SSH_PORT}"
+            return 0
+        fi
+
+        if command -v gum >/dev/null 2>&1; then
+            gum style --foreground 196 "  ✗ Porta inválida: '${entrada}'. Use um número de 1 a 65535."
+        else
+            echo -e "  ${RED}✗${NC} Porta inválida: '${entrada}'. Use um número de 1 a 65535." >&2
+        fi
+    done
+}
+
+configurar_ssh() {
     if [[ ! -f "$SSH_CONFIG" ]]; then
         log "openssh-server ausente; instalando..."
         run_step "Instalando openssh-server..." step_install_openssh
@@ -409,38 +475,60 @@ adicionar_chave_ssh_root() {
     local authorized_keys="${ssh_dir}/authorized_keys"
     local key=""
 
-    log "Configurando chave SSH pública para root"
-
     mkdir -p "$ssh_dir" >>"$LOG_FILE" 2>&1
     chmod 700 "$ssh_dir"
     touch "$authorized_keys"
 
     if [[ -n "${SSH_PUB_KEY:-}" ]]; then
         key="$SSH_PUB_KEY"
-    elif command -v gum >/dev/null 2>&1; then
-        key="$(gum input \
-            --header "Chave SSH pública para root" \
-            --placeholder "ssh-ed25519 AAAA... (deixe vazio para pular)" \
-            --prompt "> " 2>>"$LOG_FILE")" || true
+        if ! validar_chave_publica "$key"; then
+            die "SSH_PUB_KEY não parece ser uma chave pública OpenSSH válida."
+        fi
     else
-        read -rp "  Cole a chave pública SSH (deixe vazio para pular): " key || true
+        while true; do
+            if command -v gum >/dev/null 2>&1; then
+                key="$(gum input \
+                    --header "Chave pública RSA (ou OpenSSH) para root" \
+                    --header.foreground="39" \
+                    --placeholder "ssh-rsa AAAA... usuario@pc" \
+                    --prompt "> " \
+                    --width 80 2>>"$LOG_FILE")" || true
+            else
+                read -rp "  Cole a chave pública RSA para root (Enter para pular): " key || true
+            fi
+
+            [[ -z "$key" ]] && break
+
+            if validar_chave_publica "$key"; then
+                break
+            fi
+
+            if command -v gum >/dev/null 2>&1; then
+                gum style --foreground 196 "  ✗ Chave inválida. Cole uma chave pública OpenSSH (ex.: ssh-rsa AAAA...) ou Enter para pular."
+            else
+                echo -e "  ${RED}✗${NC} Chave inválida. Use uma chave pública OpenSSH ou Enter para pular." >&2
+            fi
+        done
     fi
 
     if [[ -n "$key" ]]; then
         if ! grep -Fq -- "$key" "$authorized_keys" 2>>"$LOG_FILE"; then
             printf '%s\n' "$key" >>"$authorized_keys"
             log "Chave SSH adicionada a ${authorized_keys}"
-            if command -v gum >/dev/null 2>&1; then
-                gum style --foreground 46 "  ✓ Chave SSH adicionada"
-            fi
+            log_ok "Chave SSH adicionada para root"
         else
             log "Chave SSH já presente em ${authorized_keys}"
             if command -v gum >/dev/null 2>&1; then
                 gum style --foreground 245 "  → Chave SSH já presente"
+            else
+                echo -e "  ${CYAN}→${NC} Chave SSH já presente"
             fi
         fi
     else
         log "Adição de chave SSH pulada"
+        if command -v gum >/dev/null 2>&1; then
+            gum style --foreground 245 "  → Adição de chave SSH pulada"
+        fi
     fi
 
     chmod 600 "$authorized_keys"
@@ -474,7 +562,7 @@ main() {
         local banner
         banner="$(printf "%s\n%s" \
             "$(gum style --foreground 39 --bold "🛠️  PREPARAR  •  Pre-work")" \
-            "$(gum style --foreground 245 "Repositórios, atualização e pacotes essenciais")")"
+            "$(gum style --foreground 245 "Repositórios, pacotes, banners e SSH")")"
 
         gum style \
             --border rounded \
@@ -485,29 +573,44 @@ main() {
     fi
 
     # 1 - Repositórios Debian 13
+    step "Backup e reorganização dos repositórios Debian 13 (trixie)"
     configurar_sources_debian "$executed_by"
 
     # 2 - Índices APT
-    run_step "Atualizando índices de pacotes (apt-get update)..." step_apt_update
+    step "Atualizando índices de pacotes (apt-get update)"
+    run_step "apt-get update" step_apt_update
 
     # 3 - Atualizar pacotes instalados
-    run_step "Atualizando todos os pacotes instalados..." step_apt_upgrade
+    step "Atualizando todos os pacotes instalados"
+    run_step "apt-get upgrade" step_apt_upgrade
 
     # 4 - Instalar pacotes essenciais
-    run_step "Instalando ${#PACKAGES[@]} pacotes essenciais..." step_apt_install
+    step "Instalando ${#PACKAGES[@]} pacotes essenciais"
+    run_step "apt-get install" step_apt_install
 
     # 5 - bash-completion global
+    step "Configurando bash-completion global"
     configurar_bash_completion_global
 
     # 6 - .bashrc do root
+    step "Configurando .bashrc do root"
     configurar_bashrc_root
 
-    # 7 - Banners pré/pós-login
+    # 7 - Banner pré-login
+    step "Configurando banner pré-login (/etc/issue.net)"
     configurar_banner_pre_login
+
+    # 8 - Banner pós-login
+    step "Configurando banner pós-login (/etc/profile.d/setup-banner.sh)"
     configurar_banner_pos_login
 
-    # 8 - SSH + chave pública do root
+    # 9 - SSH (pergunta a porta antes de aplicar)
+    solicitar_porta_ssh
+    step "Configurando e validando SSH (porta ${SSH_PORT})"
     configurar_ssh
+
+    # 10 - Chave pública do root (pergunta a chave RSA)
+    step "Configurando chave pública SSH para root"
     adicionar_chave_ssh_root
 
     log_ok "Preparação concluída em $(date '+%Y-%m-%d %H:%M:%S')"
