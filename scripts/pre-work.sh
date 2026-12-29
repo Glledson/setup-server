@@ -31,6 +31,7 @@ ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 LOG_FILE="/var/log/setup.log"
 export LOG_FILE
 LOG_TAG="PRE-WORK"
+export LOG_TAG
 VERSION="1.0-setup-server"
 SOURCES_LIST="/etc/apt/sources.list"
 SCRIPT_NAME="scripts/pre-work.sh"
@@ -170,7 +171,6 @@ configurar_sources_debian() {
     start_time="$(date '+%Y-%m-%d %H:%M:%S')"
     backup_dir="/var/backups/setup-server/${timestamp}"
 
-    log "Backup e reorganização dos repositórios Debian 13 (trixie)"
     mkdir -p "$backup_dir" >>"$LOG_FILE" 2>&1
 
     if [[ -f "$SOURCES_LIST" ]]; then
@@ -182,14 +182,16 @@ configurar_sources_debian() {
         old_backup="(nenhum arquivo anterior)"
     fi
 
-    # O Debian 13 usa por padrão /etc/apt/sources.list.d/debian.sources (DEB822).
-    # Desativa apenas os arquivos oficiais do Debian para evitar duplicidade,
-    # preservando repositórios de terceiros (ex.: charm.list do gum).
+    # O Debian 13 usa DEB822 (/etc/apt/sources.list.d/*.sources), com nomes
+    # que podem variar (debian.sources, 0000debian.sources, etc.). Identifica
+    # os arquivos oficiais pelo conteúdo (deb.debian.org / security.debian.org)
+    # e preserva repositórios de terceiros (charm.list, docker.list, frr, ...).
     local extra
-    for extra in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/debian.list; do
-        if [[ -f "$extra" ]]; then
+    for extra in /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do
+        [[ -f "$extra" ]] || continue
+        if grep -Eq '(deb\.debian\.org|security\.debian\.org)' "$extra" 2>>"$LOG_FILE"; then
             mv "$extra" "${backup_dir}/$(basename "$extra")" >>"$LOG_FILE" 2>&1
-            log "Desativado ${extra} -> ${backup_dir}/$(basename "$extra") (evita duplicidade)"
+            log "Desativado ${extra} -> ${backup_dir}/$(basename "$extra") (oficial Debian; evita duplicidade)"
         fi
     done
 
@@ -203,8 +205,8 @@ configurar_sources_debian() {
 # Backup anterior: ${old_backup}
 #
 # Observações:
-#   - Arquivos oficiais em /etc/apt/sources.list.d/ (debian.sources,
-#     debian.list) foram movidos para ${backup_dir} para evitar duplicidade.
+#   - Arquivos oficiais do Debian em /etc/apt/sources.list.d/ foram movidos
+#     para ${backup_dir} para evitar duplicidade (terceiros preservados).
 #   - Backports permanecem comentados; descomente se precisar.
 #   - Não edite manualmente sem fazer backup antes.
 ###############################################################################

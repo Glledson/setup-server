@@ -41,6 +41,7 @@ set -euo pipefail
 LOG_FILE="/var/log/setup.log"
 export LOG_FILE
 LOG_TAG="UNBOUND"
+export LOG_TAG
 SCRIPT_NAME="scripts/services/unbound.sh"
 
 RUN_TS="$(date '+%Y%m%d_%H%M%S')"
@@ -709,6 +710,19 @@ SYSCTL
 
     run_step_soft "Carregando nf_conntrack..." modprobe nf_conntrack || true
     run_step_soft "Aplicando sysctl..." sysctl --system || true
+
+    # 'options nf_conntrack hashsize' só vale no carregamento do módulo.
+    # Se o módulo já estava carregado, aplica o tamanho da tabela em runtime.
+    local hashsize_sysfs="/sys/module/nf_conntrack/parameters/hashsize"
+    if [[ -w "$hashsize_sysfs" ]]; then
+        if printf '%s\n' "$CONNTRACK_BUCKETS" > "$hashsize_sysfs" 2>>"$LOG_FILE"; then
+            log "Conntrack buckets aplicados em runtime: $(cat "$hashsize_sysfs" 2>/dev/null || echo "$CONNTRACK_BUCKETS")"
+        else
+            log "Aviso: não foi possível ajustar hashsize em runtime (aplicado no próximo boot)"
+        fi
+    else
+        log "Conntrack buckets: ${CONNTRACK_BUCKETS} (será aplicado no próximo boot; módulo já carregado)"
+    fi
 }
 
 # Ajusta limites do systemd para o número de FDs calculado pelo perfil
