@@ -341,9 +341,14 @@ run_unbound() {
     run_module_script "${SCRIPT_DIR}/scripts/services/unbound.sh" "DNS Recursivo (Unbound + BGP)"
 }
 
+run_bind9() {
+    run_module_script "${SCRIPT_DIR}/scripts/services/bind9.sh" "DNS Reverso (Bind9)"
+}
+
 menu_servicos() {
     local items=(
         "$(menu_row "🌐" "DNS Recursivo (Unbound + BGP)" "(disponível)")"
+        "$(menu_row "🔀" "DNS Reverso (Bind9)" "(disponível)")"
         "$(menu_row "📊" "Zabbix" "(em breve)")"
         "$(menu_row "🕒" "NTP" "(em breve)")"
         "$(menu_row "📁" "FTP" "(em breve)")"
@@ -361,16 +366,19 @@ menu_servicos() {
             *"DNS Recursivo"*|*"Unbound DNS"*|"1")
                 run_unbound
                 ;;
-            *Zabbix*|"2")
+            *"DNS Reverso"*|*"Bind9"*|"2")
+                run_bind9
+                ;;
+            *Zabbix*|"3")
                 run_module_placeholder "Zabbix"
                 ;;
-            *NTP*|"3")
+            *NTP*|"4")
                 run_module_placeholder "NTP"
                 ;;
-            *FTP*|"4")
+            *FTP*|"5")
                 run_module_placeholder "FTP"
                 ;;
-            *Voltar*|"5"|"")
+            *Voltar*|"6"|"")
                 return 0
                 ;;
             *)

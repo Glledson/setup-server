@@ -11,7 +11,7 @@
 
 > *Do servidor cru ao DNS recursivo — com um menu, sem adivinhação.*
 
-![versão](https://img.shields.io/badge/vers%C3%A3o-v0.2.1-39?style=for-the-badge)
+![versão](https://img.shields.io/badge/vers%C3%A3o-v0.3.0-39?style=for-the-badge)
 ![Debian](https://img.shields.io/badge/Debian-13%20Trixie-A9543A?style=for-the-badge&logo=debian)
 ![Bash](https://img.shields.io/badge/Bash-5.x-4EAA25?style=for-the-badge&logo=gnu-bash)
 ![Unbound](https://img.shields.io/badge/Unbound-DNSSEC%20%2B%20Anycast-1F6FEB?style=for-the-badge)
@@ -210,7 +210,7 @@ systemctl status unbound frr
 
 ## 🏷️ Versionamento
 
-A versão atual é **`v0.2.1`**, definida em **um único lugar**: `PROJECT_VERSION` em `scripts/lib/common.sh` (alimenta o menu, os cabeçalhos de log e os cabeçalhos dos arquivos gerados).
+A versão atual é **`v0.3.0`**, definida em **um único lugar**: `PROJECT_VERSION` em `scripts/lib/common.sh` (alimenta o menu, os cabeçalhos de log e os cabeçalhos dos arquivos gerados).
 
 A cada **mudança brusca** (novo recurso, mudança de comportamento, refatoração estrutural ou correção relevante), atualize `PROJECT_VERSION` **antes** do commit:
 
@@ -323,6 +323,6 @@ Fontes de dados externas (RDAP registro.br, RIPEstat, whois RADB) e documentaç�
 
 <div align="center">
 
-*Feito com bash, `gum` e café ☕ — Gledsom Oliveira · `v0.2.1`*
+*Feito com bash, `gum` e café ☕ — Gledsom Oliveira · `v0.3.0`*
 
 </div>
