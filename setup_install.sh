@@ -343,6 +343,20 @@ run_pre_work() {
     pause
 }
 
+run_unbound() {
+    local script="${SCRIPT_DIR}/scripts/services/unbound.sh"
+
+    if [[ ! -f "$script" ]]; then
+        run_module_placeholder "Unbound DNS"
+        return 0
+    fi
+
+    if ! bash "$script"; then
+        log_warn "A configuração do Unbound DNS encerrou com erro."
+    fi
+    pause
+}
+
 menu_servicos() {
     local items=(
         "$(menu_row "🌐" "Unbound DNS" "(disponível)")"
@@ -375,7 +389,7 @@ menu_servicos() {
 
         case "${choice}" in
             *"Unbound DNS"*|"1")
-                run_module_placeholder "Unbound DNS"
+                run_unbound
                 ;;
             *Zabbix*|"2")
                 run_module_placeholder "Zabbix"
