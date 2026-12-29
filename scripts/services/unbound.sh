@@ -559,7 +559,8 @@ NTP
 # Etapa 6 - Unbound
 # -------------------------
 write_unbound_fragment() {
-    local nome="$1" destino="${UNBOUND_CONF_DIR}/${nome}"
+    local nome="$1"
+    local destino="${UNBOUND_CONF_DIR}/${nome}"
     backup_file "$destino"
     cat > "$destino"
     chmod 644 "$destino"
@@ -662,7 +663,8 @@ server:
     access-control: 192.168.0.0/16      allow
     access-control: 172.16.0.0/12       allow
     access-control: 10.0.0.0/8          allow
-${extra_acl}    access-control: 0.0.0.0/0           refuse${acl_ipv6}
+${extra_acl}
+    access-control: 0.0.0.0/0           refuse${acl_ipv6}
 EOF
 
     write_unbound_fragment "30-performance.conf" << EOF
