@@ -295,6 +295,38 @@ run_module_placeholder() {
 }
 
 # -------------------------
+# Formatação dos menus
+# -------------------------
+# Todos os ícones usados são emoji de 2 células (inclui ↩️ para "Voltar"),
+# e o texto após eles é preenchido com largura fixa para alinhar as colunas
+# de descrição e de status em todos os menus.
+MENU_LABEL_WIDTH=44
+
+menu_label() {
+    printf '%-10s • %s' "$1" "$2"
+}
+
+menu_row() {
+    local icon="$1" label="$2" tag="${3:-}"
+    local row
+    # Remove o variador de emoji (U+FE0F): alguns ícones o trazem e outros
+    # não, o que deslocaria a coluna em 1 caractere no printf.
+    icon="${icon//$'\uFE0F'/}"
+    row="$(printf '%s  %-*s' "$icon" "$MENU_LABEL_WIDTH" "$label")"
+    [[ -n "$tag" ]] && row+="  ${tag}"
+    printf '%s' "$row"
+}
+
+print_menu_options() {
+    local i=1 item
+    for item in "$@"; do
+        printf '  %d) %s\n' "$i" "$item"
+        i=$((i + 1))
+    done
+    echo
+}
+
+# -------------------------
 # Módulos e submenus
 # -------------------------
 run_pre_work() {
@@ -312,6 +344,14 @@ run_pre_work() {
 }
 
 menu_servicos() {
+    local items=(
+        "$(menu_row "🌐" "Unbound DNS" "(disponível)")"
+        "$(menu_row "📊" "Zabbix" "(em breve)")"
+        "$(menu_row "🕒" "NTP" "(em breve)")"
+        "$(menu_row "📁" "FTP" "(em breve)")"
+        "$(menu_row "↩️" "Voltar ao menu principal")"
+    )
+
     while true; do
         show_banner
         show_section_title "SERVIÇOS" "Instalação e configuração de serviços"
@@ -327,18 +367,9 @@ menu_servicos() {
                 --item.foreground="252" \
                 --padding="1 2" \
                 --header "Qual serviço deseja instalar? (selecione apenas 1)" \
-                "🌐  Unbound DNS                 (disponível)" \
-                "📊  Zabbix                      (em breve)" \
-                "🕒  NTP                         (em breve)" \
-                "📁  FTP                         (em breve)" \
-                "←   Voltar ao menu principal") || true
+                "${items[@]}") || true
         else
-            echo "  1) Unbound DNS                 (disponível)"
-            echo "  2) Zabbix                      (em breve)"
-            echo "  3) NTP                         (em breve)"
-            echo "  4) FTP                         (em breve)"
-            echo "  5) Voltar ao menu principal"
-            echo
+            print_menu_options "${items[@]}"
             read -rp "  Opção: " choice || true
         fi
 
@@ -367,6 +398,12 @@ menu_servicos() {
 }
 
 menu_limpeza() {
+    local items=(
+        "$(menu_row "🧹" "Remover temporários" "(em breve)")"
+        "$(menu_row "🗑️" "Limpar cache de pacotes" "(em breve)")"
+        "$(menu_row "↩️" "Voltar ao menu principal")"
+    )
+
     while true; do
         show_banner
         show_section_title "LIMPEZA" "Remoção de temporários e manutenção"
@@ -382,14 +419,9 @@ menu_limpeza() {
                 --item.foreground="252" \
                 --padding="1 2" \
                 --header "Escolha uma opção:" \
-                "🧹  Remover temporários          (em breve)" \
-                "🗑️  Limpar cache de pacotes      (em breve)" \
-                "←   Voltar ao menu principal") || true
+                "${items[@]}") || true
         else
-            echo "  1) Remover temporários          (em breve)"
-            echo "  2) Limpar cache de pacotes      (em breve)"
-            echo "  3) Voltar ao menu principal"
-            echo
+            print_menu_options "${items[@]}"
             read -rp "  Opção: " choice || true
         fi
 
@@ -415,6 +447,13 @@ menu_limpeza() {
 # Menu principal
 # -------------------------
 main_menu() {
+    local items=(
+        "$(menu_row "🛠️"  "$(menu_label "PREPARAR" "Sources, pacotes, SSH e etcs")")"
+        "$(menu_row "⚙️"  "$(menu_label "SERVIÇOS" "DNS, Zabbix, NTP, FTP e etcs")")"
+        "$(menu_row "🧽"  "$(menu_label "LIMPEZA" "Remover temporários e cache")" "(em breve)")"
+        "$(menu_row "🚪"  "$(menu_label "SAIR" "Encerrar o Setup_Server")")"
+    )
+
     while true; do
         show_banner
         show_section_title "Menu principal" "Escolha uma categoria para continuar"
@@ -430,16 +469,9 @@ main_menu() {
                 --item.foreground="252" \
                 --padding="1 2" \
                 --header "Selecione uma opção:" \
-                "🛠️  PREPARAR   •  Sources, pacotes, SSH e etcs" \
-                "⚙️  SERVIÇOS   •  DNS, Zabbix, NTP, FTP e etcs" \
-                "🧽  LIMPEZA    •  Remover temporários e cache        (em breve)" \
-                "🚪  SAIR       •  Encerrar o Setup_Server") || true
+                "${items[@]}") || true
         else
-            echo "  1) PREPARAR   -  Sources, pacotes, SSH e etcs"
-            echo "  2) SERVIÇOS   -  DNS, Zabbix, NTP, FTP e etcs"
-            echo "  3) LIMPEZA    -  Remover temporários e cache      (em breve)"
-            echo "  4) SAIR       -  Encerrar o Setup_Server"
-            echo
+            print_menu_options "${items[@]}"
             read -rp "  Opção: " choice || true
         fi
 
