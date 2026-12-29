@@ -54,23 +54,12 @@ step_packages() {
 export -f step_packages
 
 # -------------------------
-# Etapa 2 - Configura loopback dedicado para Bind9
+# Etapa 2 - Configuração do Bind9
 # -------------------------
-configure_bind9_loopback() {
-    local loopback_conf="/etc/network/interfaces.d/loopback-bind9.conf"
-    mkdir -p /etc/network/interfaces.d
-
-    backup_file "$loopback_conf"
-
-    cat > "$loopback_conf" << EOF
-# Loopback dedicado para Bind9 (não conflita com o Unbound)
-auto lo:bind9
-iface lo:bind9 inet static
-    address ${BIND9_LO_IPV4}/32
-EOF
-
-    run_step_soft "Subindo lo:bind9..." ifup lo:bind9 || true
-    avisar_terminal "Loopback Bind9 configurado: ${BIND9_LO_IPV4}/32"
+configure_bind9_setup() {
+    mkdir -p "$BIND9_CONF_DIR"
+    mkdir -p "$BIND9_ZONE_DIR"
+    avisar_terminal "Diretórios do Bind9 preparados."
 }
 
 # -------------------------
@@ -228,17 +217,13 @@ EOF
 ${loopback_zone}
 ${ipv6_zone}
 ${zone_block}
-// Endereço do loopback dedicado para Bind9 (sem conflitar com o Unbound)
-server {
-    listen ${BIND9_LO_IPV4} port 53;
-}
 // Configurações globais
 options {
     directory "${BIND9_ZONE_DIR}";
     pid-file "/run/bind.pid";
-    listen-on { ${BIND9_LO_IPV4}; };
-    listen-on-v6 { none };
-    recursion no;          # Bind9 autoritativo — não faz recursão para clientes
+    listen-on { any; };
+    listen-on-v6 { none; };
+    recursion no;          # Bind9 autoritativo
     dnssec-validation auto;
     allow-query { any; };
     version "Bind9-Setup-Server";
@@ -317,7 +302,7 @@ configure_unbound_forward_reverse() {
 # -------------------------
 main() {
     export -f log log_ok log_warn log_error erro_ui avisar_terminal die
-    export -f step_packages configure_bind9_loopback collect_asn_blocks
+    export -f step_packages configure_bind9_setup collect_asn_blocks
     export -f generate_reverse_zones configure_bind9_named validate_and_restart_bind9
     export -f configure_unbound_forward_reverse
 
@@ -333,9 +318,9 @@ main() {
     step "1/7 — Instalando pacotes do Bind9"
     step_packages
 
-    # 2. Loopback dedicado
-    step "2/7 — Configurando loopback dedicado para Bind9"
-    configure_bind9_loopback
+    # 2. Setup
+    step "2/7 — Preparando diretórios do Bind9"
+    configure_bind9_setup
 
     # 3. Blocos ASN
     step "3/7 — Consultando blocos do ASN ${UNBOUND_ASN:-none} via RDAP/RIPEstat/RADB"
