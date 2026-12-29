@@ -11,12 +11,11 @@ set -euo pipefail
 #   2. Detecta interface, IPs, gateway, rede de clientes e tuning
 #   3. Pergunta o ASN e busca blocos IPv4/IPv6 anunciados (RIPEstat/RADB)
 #   4. Configura loopbacks DNS e sysctl/conntrack
-#   5. Configura NTPsec (preserva config gerenciada pelo módulo NTP)
-#   6. Gera fragmentos do Unbound (inclui access-control do ASN)
-#   7. Ajusta /etc/resolv.conf
-#   8. Configura BGP/FRR (preserva bloco RPKI/ROV)
-#   9. Valida e reinicia os serviços
-#  10. Verificação final (status + dig)
+#   5. Gera fragmentos do Unbound (inclui access-control do ASN)
+#   6. Ajusta /etc/resolv.conf
+#   7. Configura BGP/FRR (preserva bloco RPKI/ROV)
+#   8. Valida e reinicia os serviços
+#   9. Verificação final (status + dig)
 #
 # Variáveis opcionais (pulam as perguntas correspondentes):
 #   UNBOUND_ASN            - ASN do provedor (ex.: AS262123; 0/none = sem BGP)
@@ -48,7 +47,7 @@ UNBOUND_CONF_DIR="${UNBOUND_CONF_DIR:-/etc/unbound/unbound.conf.d}"
 UNBOUND_MAIN_CONF="/etc/unbound/unbound.conf"
 BLOCKLIST_FILE="/etc/unbound/bloqueio.conf"
 
-STEP_TOTAL=10
+STEP_TOTAL=9
 STEP_CURRENT=0
 
 RED='\033[0;31m'
@@ -161,7 +160,7 @@ step_packages() {
     local pacote
     local pacotes=(
         unbound iproute2 dnsutils bind9-dnsutils python3 curl wget
-        jq whois ca-certificates gnupg rsync ntpsec irqbalance
+        jq whois ca-certificates gnupg rsync
         frr frr-doc frr-pythontools frr-rpki-rtrlib
     )
     for pacote in "${pacotes[@]}"; do
@@ -172,7 +171,6 @@ step_packages() {
             DEBIAN_FRONTEND=noninteractive apt-get -y install "$pacote"
         fi
     done
-    systemctl enable irqbalance || true
 }
 export -f step_packages
 
@@ -529,37 +527,7 @@ SYSCTL
 }
 
 # -------------------------
-# Etapa 5 - NTPsec
-# -------------------------
-configure_ntp() {
-    if [[ -f /etc/ntpsec/ntp.conf ]] && grep -q '^# >>> NTPSEC START' /etc/ntpsec/ntp.conf; then
-        log "Configuração NTPsec gerenciada pelo módulo NTP preservada"
-        return 0
-    fi
-
-    backup_file "/etc/ntpsec/ntp.conf"
-    cat > /etc/ntpsec/ntp.conf << 'NTP'
-# Configuração NTPsec de fallback para o DNS recursivo
-driftfile /var/lib/ntpsec/ntp.drift
-leapfile /usr/share/zoneinfo/leap-seconds.list
-
-server a.st1.ntp.br iburst
-server b.st1.ntp.br iburst
-server c.st1.ntp.br iburst
-server d.st1.ntp.br iburst
-server 200.160.7.186 iburst
-
-restrict default kod nomodify nopeer noquery limited
-restrict 127.0.0.1
-restrict ::1
-NTP
-
-    run_step_soft "Habilitando NTPsec no boot..." systemctl enable ntpsec || true
-    run_step_soft "Reiniciando NTPsec..." systemctl restart ntpsec || true
-}
-
-# -------------------------
-# Etapa 6 - Unbound
+# Etapa 5 - Unbound
 # -------------------------
 write_unbound_fragment() {
     local nome="$1"
@@ -791,7 +759,7 @@ EOF
 }
 
 # -------------------------
-# Etapa 7 - resolv.conf
+# Etapa 6 - resolv.conf
 # -------------------------
 configure_resolv() {
     backup_file "/etc/resolv.conf"
@@ -813,7 +781,7 @@ configure_resolv() {
 }
 
 # -------------------------
-# Etapa 8 - BGP / FRR
+# Etapa 7 - BGP / FRR
 # -------------------------
 configure_bgp() {
     if [[ -z "$ASN" ]]; then
@@ -913,7 +881,7 @@ FRRCONF
 }
 
 # -------------------------
-# Etapas 9 e 10 - Validação
+# Etapas 8 e 9 - Validação
 # -------------------------
 validar_e_reiniciar() {
     local conflict=""
@@ -941,7 +909,7 @@ validar_e_reiniciar() {
 
 verificacao_final() {
     local svc status pid all_ok=true
-    local services=(unbound ntpsec irqbalance)
+    local services=(unbound)
     [[ -n "$ASN" ]] && services+=(frr)
 
     for svc in "${services[@]}"; do
@@ -1022,9 +990,6 @@ main() {
     step "Configurando loopbacks e parâmetros de kernel"
     configure_loopbacks
     configure_kernel
-
-    step "Configurando NTPsec"
-    configure_ntp
 
     step "Gerando fragmentos do Unbound"
     configure_unbound
