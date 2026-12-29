@@ -27,6 +27,9 @@ set -euo pipefail
 #   UNBOUND_ACCESS         - CIDRs extras autorizados no access-control
 #   UNBOUND_ALLOW_PRIVATE  - 1 (padrão) libera RFC 1918 / RFC 6598 comentadas;
 #                            0 omite essas redes do access-control
+#   UNBOUND_RATELIMIT      - qps de recursão não cacheada por zona (padrão: 1000)
+#   UNBOUND_IP_RATELIMIT   - qps por IP de origem (padrão: 0/desativado; só ativar
+#                            sem CGNAT, que compartilha o mesmo IP entre clientes)
 #   UNBOUND_CONF_DIR       - diretório de fragmentos do Unbound
 #   UNBOUND_PROFILE        - força perfil: compacto|medio|robusto|alto-desempenho
 #   UNBOUND_THREADS, UNBOUND_SLABS, UNBOUND_MSG_CACHE, UNBOUND_RRSET_CACHE,
@@ -656,6 +659,7 @@ gerar_blocos_acl() {
     BLOCO_ACL_PRIVATE=""
     BLOCO_ACL_ASN=""
     BLOCO_ACL_EXTRA=""
+    ACL_CIDR_WIDTH=$cidr_width
 
     for p in $UNBOUND_ASN_PREFIXES; do
         if validar_cidr "$p"; then
@@ -692,6 +696,13 @@ gerar_blocos_acl() {
         "${priv_cidrs[@]}" "${asn_cidrs[@]}" "${extra_cidrs[@]}"; do
         (( ${#p} > cidr_width )) && cidr_width=${#p}
     done
+    if $HAS_IPV6; then
+        for p in "::1/128" "${DNS_LO_IPV6_1}/128" "${DNS_LO_IPV6_2}/128" \
+                 "fc00::/7" "${IPV6_PREFIX}" "::/0"; do
+            (( ${#p} > cidr_width )) && cidr_width=${#p}
+        done
+    fi
+    ACL_CIDR_WIDTH=$cidr_width
 
     printf -v linha '    access-control: %-*s allow  # %s\n' \
         "$cidr_width" "127.0.0.1/32" "Loopback IPv4"
@@ -763,8 +774,12 @@ write_unbound_fragment() {
 }
 
 configure_unbound() {
-    local iface_ipv6="" outgoing_ipv6="" acl_ipv6="" ipv6_priv="" do_ip6="no"
-    local legado="${UNBOUND_CONF_DIR}/setup.conf"
+    local iface_ipv6="" outgoing_ipv6="" acl_ipv6="" acl_refuse="" do_ip6="no"
+    local ratelimit="${UNBOUND_RATELIMIT:-1000}" ip_ratelimit="${UNBOUND_IP_RATELIMIT:-0}"
+    local legado="${UNBOUND_CONF_DIR}/setup.conf" linha=""
+
+    [[ "$ratelimit" =~ ^[0-9]+$ ]] || ratelimit=1000
+    [[ "$ip_ratelimit" =~ ^[0-9]+$ ]] || ip_ratelimit=0
 
     mkdir -p "$UNBOUND_CONF_DIR" /var/log/unbound /var/lib/unbound
     touch /var/log/unbound/unbound.log "$BLOCKLIST_FILE"
@@ -824,16 +839,24 @@ LOGROTATE
     interface: ${DNS_LO_IPV6_2}"
         outgoing_ipv6="
     outgoing-interface: ${ipv6_address}"
+        printf -v acl_ipv6 '\n'
+        printf -v linha '    access-control: %-*s allow  # %s\n' \
+            "$ACL_CIDR_WIDTH" "::1/128" "Loopback IPv6"
+        acl_ipv6+="$linha"
+        printf -v linha '    access-control: %-*s allow  # %s\n' \
+            "$ACL_CIDR_WIDTH" "${DNS_LO_IPV6_1}/128" "Loopback DNS 1 (IPv6)"
+        acl_ipv6+="$linha"
+        printf -v linha '    access-control: %-*s allow  # %s\n' \
+            "$ACL_CIDR_WIDTH" "${DNS_LO_IPV6_2}/128" "Loopback DNS 2 (IPv6)"
+        acl_ipv6+="$linha"
         if [[ "${UNBOUND_ALLOW_PRIVATE:-1}" != "0" ]]; then
-            ipv6_priv="    access-control: fc00::/7     allow  # [RFC4193] ULA (redes privadas IPv6)
-"
+            printf -v linha '    access-control: %-*s allow  # %s\n' \
+                "$ACL_CIDR_WIDTH" "fc00::/7" "[RFC4193] ULA (redes privadas IPv6)"
+            acl_ipv6+="$linha"
         fi
-        acl_ipv6="
-    access-control: ::1/128                 allow  # Loopback IPv6
-    access-control: ${DNS_LO_IPV6_1}/128 allow  # Loopback DNS 1 (IPv6)
-    access-control: ${DNS_LO_IPV6_2}/128 allow  # Loopback DNS 2 (IPv6)
-${ipv6_priv}    access-control: ${IPV6_PREFIX} allow  # Rede primária IPv6 (${PRIMARY_IF})
-    access-control: ::/0                    refuse"
+        printf -v linha '    access-control: %-*s allow  # %s\n' \
+            "$ACL_CIDR_WIDTH" "${IPV6_PREFIX}" "Rede primária IPv6 (${PRIMARY_IF})"
+        acl_ipv6+="$linha"
     fi
 
     write_unbound_fragment "10-network.conf" << EOF
@@ -855,12 +878,14 @@ server:
 EOF
 
     gerar_blocos_acl
+    printf -v acl_refuse '\n    access-control: %-*s refuse  # IPv4: nega tudo por padrão\n    access-control: %-*s refuse  # IPv6: nega tudo por padrão' \
+        "$ACL_CIDR_WIDTH" "0.0.0.0/0" "$ACL_CIDR_WIDTH" "::/0"
 
     write_unbound_fragment "20-acl.conf" << EOF
 # Gerenciado por ${SCRIPT_NAME} — não edite manualmente
 # 20-acl.conf — controle de acesso às consultas (bloqueios e liberações comentados)
 server:
-${BLOCO_ACL_BASE}${BLOCO_ACL_PRIVATE}${BLOCO_ACL_ASN}${BLOCO_ACL_EXTRA}    access-control: 0.0.0.0/0           refuse${acl_ipv6}
+${BLOCO_ACL_BASE}${BLOCO_ACL_PRIVATE}${BLOCO_ACL_ASN}${BLOCO_ACL_EXTRA}${acl_ipv6}${acl_refuse}
 EOF
 
     write_unbound_fragment "30-performance.conf" << EOF
@@ -915,7 +940,7 @@ server:
     chroot: ""
     username: "unbound"
     directory: "/etc/unbound"
-    pidfile: "/var/run/unbound.pid"
+    # pidfile não é criado: o systemd inicia unbound com -d -p
 ${root_hints}
 EOF
 
@@ -951,23 +976,30 @@ EOF
 server:
     hide-identity: yes
     hide-version: yes
-    unwanted-reply-threshold: 10000000
+    unwanted-reply-threshold: 1000000
     prefetch: yes
     prefetch-key: yes
     serve-expired: yes
     serve-expired-ttl: 86400
-    cache-min-ttl: 60
+    cache-min-ttl: 10
     cache-max-ttl: 86400
     qname-minimisation: yes
     rrset-roundrobin: yes
     minimal-responses: yes
+
+    # Limite de recursão não cacheada por zona (respostas em cache não são
+    # limitadas). Ajuste via UNBOUND_RATELIMIT.
+    ratelimit: ${ratelimit}
+    # Limite por IP de origem, DESATIVADO por padrão: em CGNAT todos os
+    # assinantes compartilham o mesmo IP. Ajuste via UNBOUND_IP_RATELIMIT.
+    ip-ratelimit: ${ip_ratelimit}
 EOF
 
     write_unbound_fragment "80-blocklist.conf" << EOF
 # Gerenciado por ${SCRIPT_NAME} — não edite manualmente
 # 80-blocklist.conf — include da blocklist local
 server:
-    include: ${BLOCKLIST_FILE}
+    include: "${BLOCKLIST_FILE}"
 EOF
 
     # Encaminhamento condicional: DESATIVADO por padrão.

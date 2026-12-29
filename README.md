@@ -33,7 +33,7 @@ O script mestre valida o ambiente, sincroniza o repositório em `/opt/setup-serv
 
 ## Versionamento
 
-A versão atual é **`v0.1.2`**, definida em um único lugar: `PROJECT_VERSION` em `scripts/lib/common.sh` (usada pelo menu, cabeçalhos de log e arquivos gerados).
+A versão atual é **`v0.2.0`**, definida em um único lugar: `PROJECT_VERSION` em `scripts/lib/common.sh` (usada pelo menu, cabeçalhos de log e arquivos gerados).
 
 A cada **mudança brusca** (novo recurso, mudança de comportamento, refatoração estrutural ou correção relevante), atualize `PROJECT_VERSION` antes do commit:
 
@@ -51,6 +51,7 @@ Checklist de release: mudar `PROJECT_VERSION` → `shellcheck -S style` + `bash 
 - `access-control` em blocos comentados: loopbacks/rede primária, redes privadas RFC 1918 e CGNAT RFC 6598 (`# [RFC1918]` / `# [RFC6598]`, liberadas por padrão; `UNBOUND_ALLOW_PRIVATE=0` omite), blocos do ASN (`# [AS<n>] <titular>`) e exceções via `UNBOUND_ACCESS`; todo o resto é `refuse`.
 - Gera tuning automático baseado em CPU/RAM (wiki BPF + NLnet Labs): threads, slabs, caches, buffers, `LimitNOFILE` e THP.
 - **DNSSEC habilitado**; encaminhamento para `1.1.1.1`/`8.8.8.8` vem **desativado** (ativável só para domínios específicos via `UNBOUND_FORWARD_DOMAINS`).
+- Endurecimento: `unwanted-reply-threshold: 1000000`, `ratelimit` por zona (`UNBOUND_RATELIMIT`, padrão `1000`), `ip-ratelimit` desativado por padrão para não penalizar CGNAT (`UNBOUND_IP_RATELIMIT`), `cache-min-ttl: 10` e `::/0 refuse` explícito.
 - Configuração em `/etc/unbound/unbound.conf.d/*.conf`, validada por `unbound-checkconf` antes do restart.
 - Logs: `/var/log/setup.log` | Backups: `/var/backups/setup-server/`.
 
