@@ -15,12 +15,12 @@ set -euo pipefail
 #   7. Banner pré-login (/etc/issue.net)
 #   8. Banner pós-login (/etc/profile.d/setup-banner.sh)
 #   9. Porta + configuração SSH (/etc/ssh/sshd_config) e restart validado
-#  10. Chave SSH pública para root (via gum input no /dev/tty)
+#  10. Chave SSH pública para root (prompt via read no /dev/tty)
 #
 # Variáveis opcionais:
-#   SSH_PORT      - porta do SSH (se não definida, é solicitada via gum; padrão 22)
+#   SSH_PORT      - porta do SSH (se não definida, é solicitada no terminal; padrão 22)
 #   SSH_PUB_KEY   - chave pública a adicionar em /root/.ssh/authorized_keys
-#                   (se não definida, é solicitada via gum input)
+#                   (se não definida, é solicitada no terminal)
 #
 # Log completo: /var/log/setup.log
 # ============================================================
@@ -404,48 +404,32 @@ set_sshd_option() {
     fi
 }
 
-# Solicita uma linha de entrada garantindo o uso do TTY, com fallback
-# para read caso o gum input falhe (em vez de aceitar vazio silenciosamente).
+# Solicita uma linha diretamente no terminal (/dev/tty).
+# Usa read em vez de gum input: o gum input com --value pode absorver
+# buffers residuais de gum choose/spin e retornar valores corrompidos
+# (ex.: '2229019') sem mostrar o campo na tela.
 ask_input() {
-    local header="$1" placeholder="$2" default_value="${3:-}" width="${4:-80}"
-    local args=() err_file="" out=""
+    local header="$1" placeholder="$2" default_value="${3:-}"
+    local out=""
 
-    [[ -n "$default_value" ]] && args+=(--value "$default_value")
+    [[ -r /dev/tty ]] || return 1
 
-    if command -v gum >/dev/null 2>&1 && [[ -r /dev/tty ]]; then
-        err_file="$(mktemp)"
-        if out="$(gum input \
-            --header "$header" \
-            --header.foreground="39" \
-            --placeholder "$placeholder" \
-            --prompt "> " \
-            --width "$width" \
-            "${args[@]}" < /dev/tty 2>"$err_file")"; then
-            rm -f "$err_file"
-            printf '%s' "$out"
-            return 0
-        fi
-        local msg
-        msg="$(tr '\n' ' ' < "$err_file")"
-        rm -f "$err_file"
-        printf '[ERRO] gum input falhou: %s\n' "$msg" >>"$LOG_FILE"
-        if command -v gum >/dev/null 2>&1; then
-            gum style --foreground 196 "  ✗ Prompt gum falhou (${msg}); usando entrada simples." 2>/dev/null || true
-        fi
+    # Descarta bytes já bufferizados no TTY (resíduo de menus/spinner anteriores)
+    IFS= read -r -t 0.05 -N 4096 _ </dev/tty 2>/dev/null || true
+
+    if [[ -n "$default_value" ]]; then
+        printf '  %s [%s]: ' "$header" "$default_value" > /dev/tty
+    else
+        printf '  %s (Enter para pular): ' "$header" > /dev/tty
     fi
 
-    if [[ -r /dev/tty ]]; then
-        if [[ -n "$default_value" ]]; then
-            read -rp "  ${header} [${default_value}]: " out < /dev/tty || return 1
-            [[ -z "$out" ]] && out="$default_value"
-        else
-            read -rp "  ${header} (Enter para pular): " out < /dev/tty || return 1
-        fi
-        printf '%s' "$out"
-        return 0
+    if ! IFS= read -r out < /dev/tty; then
+        printf '\n' > /dev/tty
+        return 1
     fi
 
-    return 1
+    [[ -z "$out" ]] && out="$default_value"
+    printf '%s' "$out"
 }
 
 avisar_terminal() {
@@ -474,7 +458,7 @@ solicitar_porta_ssh() {
     fi
 
     while true; do
-        if ! entrada="$(ask_input "Porta do SSH" "Ex.: 22 ou 2222" "22" 40)"; then
+        if ! entrada="$(ask_input "Porta do SSH (Ex.: 22 ou 2222)" "" "22")"; then
             die "Sem terminal interativo para perguntar a porta SSH. Defina SSH_PORT=2222 e execute novamente."
         fi
 
@@ -536,7 +520,7 @@ adicionar_chave_ssh_root() {
         log "SSH_PUB_KEY definida vazia: adição de chave pulada sem prompt"
     else
         while true; do
-            if ! key="$(ask_input "Chave pública RSA (ou OpenSSH) para root" "ssh-rsa AAAA... usuario@pc" "" 80)"; then
+            if ! key="$(ask_input "Chave pública RSA (ou OpenSSH) para root" "" "")"; then
                 die "Sem terminal interativo para perguntar a chave SSH. Defina SSH_PUB_KEY e execute novamente."
             fi
 
