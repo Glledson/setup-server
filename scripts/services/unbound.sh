@@ -9,7 +9,7 @@ set -euo pipefail
 # Fluxo único guiado (progresso [n/10 | %]):
 #   1. Instala Unbound, FRR (repos Debian) e utilitários
 #   2. Detecta interface, IPs, gateway, rede de clientes e tuning
-#   3. Pergunta o ASN e busca blocos IPv4/IPv6 anunciados (RIPEstat/RADB)
+#   3. Pergunta o ASN e busca blocos IPv4/IPv6 via RDAP (registro.br)
 #   4. Configura loopbacks DNS e sysctl/conntrack
 #   5. Gera fragmentos do Unbound (inclui access-control do ASN)
 #   6. Ajusta /etc/resolv.conf
@@ -370,22 +370,52 @@ except Exception:
 # -------------------------
 # Etapa 3 - ASN e blocos BGP
 # -------------------------
-buscar_blocos_asn() {
-    local asn="$1" url tmp="" raw="" prefix="" out=""
+# Consulta RDAP do registro.br (/autnum/<ASN>) e extrai os blocos dos links
+# "related" (/ip/<CIDR>); também captura o nome do titular (registrant).
+# Se o RDAP não retornar blocos, tenta RIPEstat e depois whois RADB.
+consultar_blocos_asn() {
+    local asn="$1" numero tmp="" raw="" nome="" prefix="" out="" fonte=""
+    numero="${asn#AS}"
+    UNBOUND_ASN_PREFIXES=""
+    ASN_ORG=""
 
-    url="https://stat.ripe.net/data/announced-prefixes/data.json?resource=${asn}"
     tmp="$(mktemp)"
-    if curl -fsSL --max-time 20 "$url" -o "$tmp" 2>>"$LOG_FILE"; then
-        raw="$(jq -r 'select(.status == "ok") | .data.prefixes[].prefix' "$tmp" 2>>"$LOG_FILE" | sort -u)" || true
-        log "RIPEstat: $(printf '%s' "$raw" | wc -w) prefixo(s) para ${asn}"
+    if curl -fsSL --max-time 15 -H 'Accept: application/rdap+json' \
+        "https://rdap.registro.br/autnum/${numero}" -o "$tmp" 2>>"$LOG_FILE"; then
+        raw="$(jq -r '.links[]? | select(.rel == "related") | .href // empty' "$tmp" 2>>"$LOG_FILE" \
+            | sed -n 's|.*/ip/||p' | sort -u)" || true
+        nome="$(jq -r '.entities[]? | select(.roles // [] | index("registrant")) | .vcardArray[1][]? | select(.[0] == "fn") | .[3] // empty' "$tmp" 2>>"$LOG_FILE" \
+            | sed -n '1p')" || true
+        [[ -n "$nome" ]] && ASN_ORG="$nome"
+        if [[ -n "$raw" ]]; then
+            fonte="RDAP registro.br"
+            log "RDAP registro.br: $(printf '%s' "$raw" | wc -w) prefixo(s) para ${asn}${ASN_ORG:+ (${ASN_ORG})}"
+        else
+            log "RDAP registro.br sem blocos related para ${asn}; tentando RIPEstat"
+        fi
     else
-        log "RIPEstat indisponível para ${asn}; tentando whois RADB"
+        log "RDAP registro.br indisponível para ${asn}; tentando RIPEstat"
     fi
     rm -f "$tmp"
+
+    if [[ -z "$raw" ]]; then
+        tmp="$(mktemp)"
+        if curl -fsSL --max-time 20 \
+            "https://stat.ripe.net/data/announced-prefixes/data.json?resource=${asn}" \
+            -o "$tmp" 2>>"$LOG_FILE"; then
+            raw="$(jq -r 'select(.status == "ok") | .data.prefixes[].prefix' "$tmp" 2>>"$LOG_FILE" | sort -u)" || true
+            [[ -n "$raw" ]] && fonte="RIPEstat"
+            log "RIPEstat: $(printf '%s' "$raw" | wc -w) prefixo(s) para ${asn}"
+        else
+            log "RIPEstat indisponível para ${asn}; tentando whois RADB"
+        fi
+        rm -f "$tmp"
+    fi
 
     if [[ -z "$raw" ]] && command -v whois >/dev/null 2>&1; then
         raw="$(whois -h whois.radb.net -- "-i origin ${asn}" 2>>"$LOG_FILE" \
             | awk '/^(route|route6):/ {print $2}' | sort -u)" || true
+        [[ -n "$raw" ]] && fonte="whois RADB"
         log "whois RADB: $(printf '%s' "$raw" | wc -w) prefixo(s) para ${asn}"
     fi
 
@@ -394,7 +424,8 @@ buscar_blocos_asn() {
             out+="${out:+ }${prefix}"
         fi
     done
-    printf '%s' "$out"
+    UNBOUND_ASN_PREFIXES="$out"
+    [[ -n "$fonte" ]] && log "Fonte dos blocos de ${asn}: ${fonte}"
 }
 
 collect_asn() {
@@ -428,9 +459,9 @@ collect_asn() {
     asn_num="${asn_num#as}"
     ASN="$((10#$asn_num))"
 
-    avisar_terminal "Consultando blocos IPv4/IPv6 anunciados por AS${ASN}..."
-    log "Consulta BGP para AS${ASN}"
-    UNBOUND_ASN_PREFIXES="$(buscar_blocos_asn "AS${ASN}")"
+    avisar_terminal "Consultando blocos IPv4/IPv6 de AS${ASN} via RDAP (registro.br)..."
+    log "Consulta RDAP/ASN para AS${ASN}"
+    consultar_blocos_asn "AS${ASN}"
 
     local v4=0 v6=0 p
     for p in $UNBOUND_ASN_PREFIXES; do
@@ -438,8 +469,8 @@ collect_asn() {
     done
 
     if (( v4 + v6 > 0 )); then
-        avisar_terminal "AS${ASN}: ${v4} bloco(s) IPv4 e ${v6} bloco(s) IPv6 liberados no Unbound"
-        log "Blocos AS${ASN}: ${v4} IPv4, ${v6} IPv6"
+        avisar_terminal "AS${ASN}${ASN_ORG:+ (${ASN_ORG})}: ${v4} bloco(s) IPv4 e ${v6} bloco(s) IPv6 liberados no Unbound"
+        log "Blocos AS${ASN}${ASN_ORG:+ (${ASN_ORG})}: ${v4} IPv4, ${v6} IPv6"
     else
         avisar_terminal "Nenhum bloco encontrado para AS${ASN}; use UNBOUND_ACCESS se precisar liberar redes"
         log "Aviso: nenhum prefixo obtido para AS${ASN}"
