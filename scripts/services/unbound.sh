@@ -19,7 +19,7 @@ set -euo pipefail
 #  10. Verificação final (status + dig)
 #
 # Variáveis opcionais (pulam as perguntas correspondentes):
-#   UNBOUND_ASN            - ASN do provedor (ex.: AS262123; 00000/none = sem BGP)
+#   UNBOUND_ASN            - ASN do provedor (ex.: AS262123; 0/none = sem BGP)
 #   UNBOUND_ACCESS         - CIDRs extras autorizados no access-control
 #   UNBOUND_CONF_DIR       - diretório de fragmentos do Unbound
 #   CLIENT_NET, UNBOUND_MSG_CACHE, UNBOUND_RRSET_CACHE, CONNTRACK_MAX
@@ -63,6 +63,7 @@ NC='\033[0m'
 # -------------------------
 log() {
     local ts
+    [[ -n "${LOG_FILE:-}" ]] || LOG_FILE="/var/log/setup.log"
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
     printf '[%s] [UNBOUND] [INFO] %s\n' "$ts" "$*" >>"$LOG_FILE"
 }
@@ -130,7 +131,7 @@ run_step() {
     log "Executando: ${title}"
     if command -v gum >/dev/null 2>&1; then
         if gum spin --spinner dot --title "  ${title}" -- \
-            bash -c '"$@" >>"$0" 2>&1' "$LOG_FILE" "$@"; then
+            bash -c '"${@:2}" >>"$1" 2>&1' _ "$LOG_FILE" "$@"; then
             return 0
         fi
     elif "$@" >>"$LOG_FILE" 2>&1; then
@@ -146,7 +147,7 @@ run_step_soft() {
     log "Executando (não fatal): ${title}"
     if command -v gum >/dev/null 2>&1; then
         if gum spin --spinner dot --title "  ${title}" -- \
-            bash -c '"$@" >>"$0" 2>&1' "$LOG_FILE" "$@"; then
+            bash -c '"${@:2}" >>"$1" 2>&1' _ "$LOG_FILE" "$@"; then
             return 0
         fi
     elif "$@" >>"$LOG_FILE" 2>&1; then
@@ -404,15 +405,16 @@ collect_asn() {
     if [[ -n "${UNBOUND_ASN:-}" ]]; then
         entrada="$UNBOUND_ASN"
     else
-        entrada="$(ask_input "ASN do provedor (ex.: AS262123; 00000 para pular BGP)" "")" \
-            || die "Sem terminal para perguntar o ASN. Defina UNBOUND_ASN=00000 (sem BGP) ou UNBOUND_ACCESS."
+        entrada="$(ask_input "ASN do provedor (ex.: AS262123; 0 ou none para pular BGP)" "")" \
+            || die "Sem terminal para perguntar o ASN. Defina UNBOUND_ASN=0 (sem BGP) ou UNBOUND_ACCESS."
     fi
 
     entrada="$(normalizar_lista "$entrada")"
     entrada="${entrada%% *}"
     entrada="${entrada//[[:space:]]/}"
 
-    if [[ -z "$entrada" || "${entrada,,}" == "none" || "$entrada" == "00000" ]]; then
+    if [[ -z "$entrada" || "${entrada,,}" == "none" || "${entrada,,}" == "sem" || \
+          "${entrada,,}" == "nao" || "${entrada,,}" == "não" || "$entrada" =~ ^0+$ ]]; then
         ASN=""
         UNBOUND_ASN_PREFIXES=""
         avisar_terminal "BGP desativado — libere as redes manualmente se necessário"
@@ -582,7 +584,17 @@ configure_unbound() {
         log "Configuração monolítica antiga removida: ${legado}"
     fi
 
-    if ! grep -Eq '^[[:space:]]*include:[[:space:]]+.*unbound\.conf\.d' "$UNBOUND_MAIN_CONF" 2>>"$LOG_FILE"; then
+    # O Debian 13 já traz 'include-toplevel: "/etc/unbound/unbound.conf.d/*.conf"'
+    # em /etc/unbound/unbound.conf. Um 'include:' extra duplica TODOS os fragmentos
+    # e faz o unbound-checkconf falhar (interface: 127.0.0.1 present twice).
+    if grep -Eq '^[[:space:]]*include-toplevel:[[:space:]]+.*unbound\.conf\.d' "$UNBOUND_MAIN_CONF" 2>>"$LOG_FILE"; then
+        if grep -Eq '^[[:space:]]*include:[[:space:]]+.*unbound\.conf\.d' "$UNBOUND_MAIN_CONF" 2>>"$LOG_FILE"; then
+            backup_file "$UNBOUND_MAIN_CONF"
+            sed -i -E '/^[[:space:]]*include:[[:space:]]+.*unbound\.conf\.d/d' "$UNBOUND_MAIN_CONF"
+            log "include duplicado removido de ${UNBOUND_MAIN_CONF} (include-toplevel já presente)"
+        fi
+    elif ! grep -Eq '^[[:space:]]*include(-toplevel)?:[[:space:]]+.*unbound\.conf\.d' "$UNBOUND_MAIN_CONF" 2>>"$LOG_FILE"; then
+        backup_file "$UNBOUND_MAIN_CONF"
         printf '\ninclude: "/etc/unbound/unbound.conf.d/*.conf"\n' >>"$UNBOUND_MAIN_CONF"
         log "include de unbound.conf.d adicionado a ${UNBOUND_MAIN_CONF}"
     fi
